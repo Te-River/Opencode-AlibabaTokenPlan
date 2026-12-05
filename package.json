@@ -1,21 +1,27 @@
 {
   "name": "@te-river/opencode-alibabatokenplan",
-  "version": "0.2.23",
-  "description": "OpenCode v2 TUI plugin: Aliyun Bailian Token Plan personal quota and discount windows in one panel.",
+  "version": "0.3.0",
+  "description": "OpenCode v2 plugin: Aliyun Bailian Token Plan quota, usage and discount windows for TUI and Desktop.",
   "type": "module",
   "exports": {
     ".": {
-      "types": "./dist/tui.d.ts",
-      "default": "./dist/tui.js"
+      "types": "./dist/server.d.ts",
+      "default": "./dist/server.js"
     },
     "./tui": {
       "types": "./dist/tui.d.ts",
       "default": "./dist/tui.js"
+    },
+    "./gui-experimental": {
+      "default": "./dist/gui-experimental.cjs"
     }
   },
   "files": [
+    "dist/server.js",
+    "dist/server.d.ts",
     "dist/tui.js",
     "dist/tui.d.ts",
+    "dist/gui-experimental.cjs",
     "README.md",
     "CHANGELOG.md",
     "AGENT_INSTALL.md",
@@ -33,6 +39,7 @@
     "opencode",
     "plugin",
     "tui",
+    "desktop",
     "opentui",
     "bailian",
     "token-plan",
@@ -59,22 +66,30 @@
   "devDependencies": {
     "@babel/core": "^7.28.0",
     "@babel/preset-typescript": "^7.27.1",
-    "@opencode/plugin": "2.0.16",
+    "@opencode/plugin": "2.4.5",
     "@types/node": "^22.0.0",
     "babel-preset-solid": "^1.9.12",
+    "electron": "^45.0.0",
     "esbuild": "^0.24.0",
-    "typescript": "^5.7.0"
+    "typescript": "^5.7.0",
+    "vite": "^7.0.0",
+    "vite-plugin-solid": "^2.11.0"
   },
   "peerDependencies": {
-    "@opencode/plugin": "2.0.16"
+    "@opencode/plugin": ">=2.0.16 <3"
   },
   "peerDependenciesMeta": {
     "@opencode/plugin": {
       "optional": true
     }
   },
+  "overrides": {
+    "@opencode/plugin": {
+      "@opentui/core": "$@opentui/core",
+      "@opentui/solid": "$@opentui/solid"
+    }
+  },
   "engines": {
     "node": ">=22.5.0"
   }
 }
-

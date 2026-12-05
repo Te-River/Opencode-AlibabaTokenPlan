@@ -4,12 +4,12 @@
 // /tokenplan 对话框（额度 + 优惠合体）。
 
 import { Plugin } from "@opencode/plugin/tui";
+import { PLUGIN_ID } from "../shared/id";
 import type { TuiContext } from "./context";
 import { createTokenPlanView, type TokenPlanView } from "./state";
 import { FooterView, SidebarView } from "./views";
 import { TokenPlanPanel } from "./panel";
 
-const PLUGIN_ID = "@te-river/opencode-alibabatokenplan";
 // 每轮对话结束都会 refresh；15s 内的连发合并成一次，免得刷爆控制台接口。
 const STEP_REFRESH_GAP_MS = 15_000;
 
