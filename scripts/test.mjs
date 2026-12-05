@@ -188,7 +188,6 @@ test("回退链：snapshot 目录加实时文档构建出完整 StatusFile", () 
   assert.equal(st.schemaVersion, 1);
   assert.equal(st.sources.catalog, "bailian-snapshot");
   assert.ok(st.windows.length >= 1);
-  assert.equal(st.textModels.length, 8);
   assert.ok(st.offers.every((o) => o.origins.length >= 1));
 });
 
@@ -291,7 +290,15 @@ test("合并状态：TokenPlanStatus 同时带额度与优惠两段（v1 优惠�
   assert.equal(merged.discount.snapshotDate, officialDocument.fetchedAt.slice(0, 10));
   assert.ok(merged.discount.windows.length >= 1);
   assert.match(merged.discount.windows[0].label, new RegExp(`文源 ${officialDocument.fetchedAt.slice(0, 10)}`));
-  assert.ok(merged.discount.textModels.length >= 1); // 价格表必须跟着走（不是 models:[] 的空壳）
+  // 生产路径只采信官方文档：静态目录的过期折扣（qwen3.7-max 5 折、qwen3.6、glm）不得出现
+  const offerModels = new Set(merged.discount.offers.flatMap((offer) => offer.models));
+  assert.ok(offerModels.size > 0);
+  for (const stale of ["qwen3.7-max", "qwen3.7-plus", "qwen3.6-plus", "qwen3.6-flash", "glm-5.2"]) {
+    assert.equal(offerModels.has(stale), false, `静态目录的 ${stale} 不应再生成优惠`);
+  }
+  for (const expected of ["qwen3.8-max", "qwen3.8-flash", "qwen4-max-preview"]) {
+    assert.equal(offerModels.has(expected), true, `官方文档的 ${expected} 必须在优惠里`);
+  }
   assert.ok(merged.discount.discounts.some((d) => d.model === "qwen3.8-max" && d.bestFactors["cny-price"] === 0.4));
 });
 

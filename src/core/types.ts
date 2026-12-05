@@ -60,14 +60,6 @@ export interface StatusFile {
   windows: WindowView[];
   offers: OfferRule[];
   discounts: DiscountEntry[];
-  textModels: {
-    model: string;
-    input: string;
-    cache: string;
-    output: string;
-    bands?: "峰/谷";
-    badge?: { label: string; countdown: string };
-  }[];
   quota: { available: boolean; checkedAt?: string; data?: unknown; hint?: string };
   notices: { kind: "free-calls" | "policy"; text: string; source: string; expired?: boolean }[];
 }

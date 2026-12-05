@@ -226,16 +226,6 @@ function mergeOffers(all) {
 // src/core/bailian-snapshot.ts
 var CREDITS_PER_YUAN = 250;
 var BAILIAN_SNAPSHOT_AT = "2026-08-30";
-var TOKEN_PLAN_TEXT_MODELS = [
-  "qwen3.8-max",
-  "qwen3.8-flash",
-  "qwen3.7-max",
-  "qwen3.7-plus",
-  "qwen3.6-plus",
-  "qwen3.6-flash",
-  "glm-5.2",
-  "deepseek-v4-pro-0813"
-];
 function bailianSnapshotModels() {
   const P = (name, type, price, unit = "\u6BCF\u767E\u4E07tokens", band, discount) => ({ name, type, price, unit, ...band ? { band } : {}, ...discount !== void 0 ? { discount } : {} });
   return [
@@ -614,49 +604,6 @@ function buildDiscounts(offers) {
   });
   return out;
 }
-function pickPrice(prices, type, band) {
-  return prices.find((p) => p.type === type && (band ? p.band === band : !p.band || p.band === "standard"));
-}
-function creditsPerM(price) {
-  const v = price * CREDITS_PER_YUAN;
-  return Number.isInteger(v) ? v.toLocaleString("en-US") : String(Number(v.toFixed(1)));
-}
-function buildTextModels(models, windows, now) {
-  return TOKEN_PLAN_TEXT_MODELS.map((name) => {
-    const m = models.find((x) => x.model === name) || models.find((x) => x.family === name);
-    let badge;
-    for (const w of windows) {
-      if (w.models.some((x) => x.model === name)) {
-        const ws = windowState(w, now);
-        badge = {
-          label: w.label,
-          countdown: ws.active ? `${fmtCountdown(ws.minutesToNextBoundary)}\u540E\u7ED3\u675F\uFF08${w.end}\uFF09` : `${fmtCountdown(ws.minutesToNextBoundary)}\u540E\u5F00\u59CB\uFF08${w.start}\uFF09`
-        };
-        break;
-      }
-    }
-    if (!m) {
-      return { model: name, input: "\u2014", cache: "\u2014", output: "\u2014", ...badge ? { badge } : {} };
-    }
-    const peakIn = pickPrice(m.prices, "input_token", "peak");
-    const offIn = pickPrice(m.prices, "input_token", "offpeak");
-    const stdIn = pickPrice(m.prices, "input_token");
-    const stdOut = pickPrice(m.prices, "output_token", "peak") || pickPrice(m.prices, "output_token");
-    const offOut = pickPrice(m.prices, "output_token", "offpeak");
-    const stdCache = pickPrice(m.prices, "input_token_cache", "peak") || pickPrice(m.prices, "input_token_cache") || pickPrice(m.prices, "input_token_cache_read");
-    const offCache = pickPrice(m.prices, "input_token_cache", "offpeak") || pickPrice(m.prices, "input_token_cache_read", "offpeak");
-    const dual = !!(peakIn && offIn);
-    const pair = (a, b) => a ? b ? `${creditsPerM(a.price)} / ${creditsPerM(b.price)}` : creditsPerM(a.price) : "\u2014";
-    return {
-      model: name,
-      input: dual ? pair(peakIn, offIn) : pair(stdIn),
-      cache: dual ? pair(stdCache, offCache) : pair(stdCache),
-      output: dual ? pair(stdOut, offOut) : pair(stdOut),
-      ...dual ? { bands: "\u5CF0/\u8C37" } : {},
-      ...badge ? { badge } : {}
-    };
-  });
-}
 function buildNotices(offers, now) {
   return offers.filter((r) => r.kind === "free-calls" || r.kind === "policy").map((r) => ({
     kind: r.kind,
@@ -684,7 +631,6 @@ function buildStatus(catalog, now = /* @__PURE__ */ new Date(), quota, documentR
     windows,
     offers,
     discounts: buildDiscounts(offers),
-    textModels: buildTextModels(catalog.models, windows, now),
     quota: quota ?? { available: false, hint: "\u672A\u6388\u6743 \xB7 \u6253\u5F00 /tokenplan \u6388\u6743" },
     notices: buildNotices(offers, now)
   };
@@ -696,7 +642,7 @@ function stateDir() {
 // src/core/status-model.ts
 function buildDiscountSnapshot(now = /* @__PURE__ */ new Date(), document) {
   const st = buildStatus(
-    { source: "snapshot", models: bailianSnapshotModels(), fetchedAt: BAILIAN_SNAPSHOT_AT },
+    { source: "snapshot", models: [], fetchedAt: BAILIAN_SNAPSHOT_AT },
     now,
     void 0,
     document?.offers ?? []
@@ -707,7 +653,6 @@ function buildDiscountSnapshot(now = /* @__PURE__ */ new Date(), document) {
     windows: st.windows,
     offers: st.offers,
     discounts: st.discounts,
-    textModels: st.textModels,
     notices: st.notices
   };
 }
@@ -2133,7 +2078,6 @@ export {
   QUOTA_CACHE_SCHEMA,
   SH_OFFSET_MIN,
   STALE_AFTER_SEC,
-  TOKEN_PLAN_TEXT_MODELS,
   bailianSnapshotModels,
   baseHeaders,
   buildCornerstone,

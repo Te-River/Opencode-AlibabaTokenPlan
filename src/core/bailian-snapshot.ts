@@ -9,18 +9,6 @@ export const CREDITS_PER_YUAN = 250;
 
 export const BAILIAN_SNAPSHOT_AT = "2026-08-30";
 
-// Token Plan 个人版支持的文本模型（主表筛选）
-export const TOKEN_PLAN_TEXT_MODELS = [
-  "qwen3.8-max",
-  "qwen3.8-flash",
-  "qwen3.7-max",
-  "qwen3.7-plus",
-  "qwen3.6-plus",
-  "qwen3.6-flash",
-  "glm-5.2",
-  "deepseek-v4-pro-0813",
-];
-
 export function bailianSnapshotModels(): ModelEntry[] {
   const P = (name: string, type: string, price: number, unit = "每百万tokens", band?: string, discount?: number): PriceEntry =>
     ({ name, type, price, unit, ...(band ? { band } : {}), ...(discount !== undefined ? { discount } : {}) });

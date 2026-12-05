@@ -1349,88 +1349,6 @@ async function fetchPersonalPlanOffers(opts = {}) {
 // src/core/bailian-snapshot.ts
 var CREDITS_PER_YUAN = 250;
 var BAILIAN_SNAPSHOT_AT = "2026-08-30";
-var TOKEN_PLAN_TEXT_MODELS = [
-  "qwen3.8-max",
-  "qwen3.8-flash",
-  "qwen3.7-max",
-  "qwen3.7-plus",
-  "qwen3.6-plus",
-  "qwen3.6-flash",
-  "glm-5.2",
-  "deepseek-v4-pro-0813"
-];
-function bailianSnapshotModels() {
-  const P = (name, type, price, unit = "\u6BCF\u767E\u4E07tokens", band, discount) => ({ name, type, price, unit, ...band ? { band } : {}, ...discount !== void 0 ? { discount } : {} });
-  return [
-    {
-      family: "qwen3.8-max",
-      model: "qwen3.8-max",
-      provider: "qwen",
-      context: 1e6,
-      prices: [P("\u8F93\u5165", "input_token", 12), P("\u8F93\u51FA", "output_token", 36), P("\u8F93\u5165\uFF08\u7F13\u5B58\u547D\u4E2D\uFF09", "input_token_cache", 1.5), P("\u8F93\u5165\uFF08Batch Chat\uFF09", "input_token_batch_chat", 12, "\u6BCF\u767E\u4E07tokens", void 0, 0.5), P("\u8F93\u51FA\uFF08Batch Chat\uFF09", "output_token_batch_chat", 36, "\u6BCF\u767E\u4E07tokens", void 0, 0.5)]
-    },
-    {
-      family: "qwen3.8-flash",
-      model: "qwen3.8-flash",
-      provider: "qwen",
-      context: 1e6,
-      prices: [P("\u8F93\u5165", "input_token", 0.8), P("\u8F93\u51FA", "output_token", 2.7), P("\u8F93\u5165\uFF08\u7F13\u5B58\u547D\u4E2D\uFF09", "input_token_cache", 0.1)]
-    },
-    {
-      family: "qwen3.7-max",
-      model: "qwen3.7-max",
-      provider: "qwen",
-      context: 1e6,
-      prices: [P("\u8F93\u5165", "input_token", 12), P("\u8F93\u51FA", "output_token", 36), P("\u8F93\u5165\uFF08\u7F13\u5B58\u547D\u4E2D\uFF09", "input_token_cache", 2.4), P("\u8F93\u5165", "input_token", 12, "\u6BCF\u767E\u4E07tokens", "standard", 0.5)]
-    },
-    {
-      family: "qwen3.6-plus",
-      model: "qwen3.6-plus",
-      provider: "qwen",
-      context: 1e6,
-      prices: [P("\u8F93\u5165", "input_token", 0.8), P("\u8F93\u51FA", "output_token", 4.8), P("\u8F93\u5165\uFF08\u7F13\u5B58\u547D\u4E2D\uFF09", "input_token_cache", 0.08)]
-    },
-    {
-      family: "deepseek",
-      model: "deepseek-v4-pro-0813",
-      provider: "deepseek",
-      context: 1e6,
-      prices: [P("\u8F93\u5165", "input_token", 9, "\u6BCF\u767E\u4E07tokens", "peak"), P("\u8F93\u5165", "input_token", 4.5, "\u6BCF\u767E\u4E07tokens", "offpeak"), P("\u8F93\u51FA", "output_token", 27, "\u6BCF\u767E\u4E07tokens", "peak"), P("\u8F93\u51FA", "output_token", 13.5, "\u6BCF\u767E\u4E07tokens", "offpeak"), P("\u8F93\u5165\uFF08\u7F13\u5B58\u547D\u4E2D\uFF09", "input_token_cache", 0.9, "\u6BCF\u767E\u4E07tokens", "peak"), P("\u8F93\u5165\uFF08\u7F13\u5B58\u547D\u4E2D\uFF09", "input_token_cache", 0.45, "\u6BCF\u767E\u4E07tokens", "offpeak")]
-    },
-    {
-      family: "deepseek",
-      model: "deepseek-v4-pro",
-      provider: "deepseek",
-      context: 1e6,
-      prices: [P("\u8F93\u5165", "input_token", 12), P("\u8F93\u51FA", "output_token", 24), P("\u8F93\u5165\uFF08\u7F13\u5B58\u547D\u4E2D\uFF09", "input_token_cache", 1)]
-    },
-    {
-      family: "glm-5.2",
-      model: "glm-5.2",
-      provider: "zhipu",
-      context: 2e5,
-      prices: [P("\u8F93\u5165", "input_token", 8), P("\u8F93\u51FA", "output_token", 28), P("\u8F93\u5165\uFF08\u7F13\u5B58\u547D\u4E2D\uFF09", "input_token_cache", 2)]
-    },
-    {
-      family: "wan-video",
-      model: "wan-video",
-      provider: "wan",
-      prices: [P("\u89C6\u9891\u751F\u6210\uFF08480P\uFF09", "video_ratio_480p", 0.45, "\u6BCF\u79D2"), P("\u89C6\u9891\u751F\u6210\uFF08720P\uFF09", "video_ratio_720p", 0.9, "\u6BCF\u79D2"), P("\u89C6\u9891\u751F\u6210\uFF081080P\uFF09", "video_ratio_1080p", 1.8, "\u6BCF\u79D2"), P("\u89C6\u9891\u751F\u6210\uFF08720P\xB7\u9650\u65F6\uFF09", "video_ratio_720p", 0.6, "\u6BCF\u79D2", void 0, 0.7)]
-    },
-    {
-      family: "qwen-image",
-      model: "qwen-image",
-      provider: "qwen",
-      prices: [P("\u56FE\u7247\u751F\u6210", "image_number", 0.25, "\u6BCF\u5F20")]
-    },
-    {
-      family: "qwen-image-plus",
-      model: "qwen-image-plus",
-      provider: "qwen",
-      prices: [P("\u56FE\u7247\u751F\u6210", "image_number", 0.2, "\u6BCF\u5F20")]
-    }
-  ];
-}
 
 // src/core/merge.ts
 function originRank(origin) {
@@ -1549,17 +1467,6 @@ function shanghaiISO(ms) {
   const d = new Date(ms + SH_OFFSET_MIN * 6e4);
   const p = (n, w = 2) => String(n).padStart(w, "0");
   return d.getUTCFullYear() + "-" + p(d.getUTCMonth() + 1) + "-" + p(d.getUTCDate()) + "T" + p(d.getUTCHours()) + ":" + p(d.getUTCMinutes()) + ":" + p(d.getUTCSeconds()) + "." + p(d.getUTCMilliseconds(), 3) + "+08:00";
-}
-function fmtCountdown(mins) {
-  if (mins <= 0) return "\u4E0D\u8DB3 1 \u5206\u949F";
-  const d = Math.floor(mins / DAY_MIN);
-  const h = Math.floor(mins % DAY_MIN / 60);
-  const m = mins % 60;
-  const parts = [];
-  if (d) parts.push(d + " \u5929");
-  if (h) parts.push(h + " \u5C0F\u65F6");
-  parts.push(m + " \u5206\u949F");
-  return parts.join(" ");
 }
 
 // src/core/status.ts
@@ -1686,49 +1593,6 @@ function buildDiscounts(offers) {
   });
   return out;
 }
-function pickPrice(prices, type, band) {
-  return prices.find((p) => p.type === type && (band ? p.band === band : !p.band || p.band === "standard"));
-}
-function creditsPerM(price) {
-  const v = price * CREDITS_PER_YUAN;
-  return Number.isInteger(v) ? v.toLocaleString("en-US") : String(Number(v.toFixed(1)));
-}
-function buildTextModels(models, windows, now) {
-  return TOKEN_PLAN_TEXT_MODELS.map((name) => {
-    const m = models.find((x) => x.model === name) || models.find((x) => x.family === name);
-    let badge;
-    for (const w of windows) {
-      if (w.models.some((x) => x.model === name)) {
-        const ws = windowState(w, now);
-        badge = {
-          label: w.label,
-          countdown: ws.active ? `${fmtCountdown(ws.minutesToNextBoundary)}\u540E\u7ED3\u675F\uFF08${w.end}\uFF09` : `${fmtCountdown(ws.minutesToNextBoundary)}\u540E\u5F00\u59CB\uFF08${w.start}\uFF09`
-        };
-        break;
-      }
-    }
-    if (!m) {
-      return { model: name, input: "\u2014", cache: "\u2014", output: "\u2014", ...badge ? { badge } : {} };
-    }
-    const peakIn = pickPrice(m.prices, "input_token", "peak");
-    const offIn = pickPrice(m.prices, "input_token", "offpeak");
-    const stdIn = pickPrice(m.prices, "input_token");
-    const stdOut = pickPrice(m.prices, "output_token", "peak") || pickPrice(m.prices, "output_token");
-    const offOut = pickPrice(m.prices, "output_token", "offpeak");
-    const stdCache = pickPrice(m.prices, "input_token_cache", "peak") || pickPrice(m.prices, "input_token_cache") || pickPrice(m.prices, "input_token_cache_read");
-    const offCache = pickPrice(m.prices, "input_token_cache", "offpeak") || pickPrice(m.prices, "input_token_cache_read", "offpeak");
-    const dual = !!(peakIn && offIn);
-    const pair = (a, b) => a ? b ? `${creditsPerM(a.price)} / ${creditsPerM(b.price)}` : creditsPerM(a.price) : "\u2014";
-    return {
-      model: name,
-      input: dual ? pair(peakIn, offIn) : pair(stdIn),
-      cache: dual ? pair(stdCache, offCache) : pair(stdCache),
-      output: dual ? pair(stdOut, offOut) : pair(stdOut),
-      ...dual ? { bands: "\u5CF0/\u8C37" } : {},
-      ...badge ? { badge } : {}
-    };
-  });
-}
 function buildNotices(offers, now) {
   return offers.filter((r) => r.kind === "free-calls" || r.kind === "policy").map((r) => ({
     kind: r.kind,
@@ -1756,7 +1620,6 @@ function buildStatus(catalog, now = /* @__PURE__ */ new Date(), quota, documentR
     windows,
     offers,
     discounts: buildDiscounts(offers),
-    textModels: buildTextModels(catalog.models, windows, now),
     quota: quota ?? { available: false, hint: "\u672A\u6388\u6743 \xB7 \u6253\u5F00 /tokenplan \u6388\u6743" },
     notices: buildNotices(offers, now)
   };
@@ -1768,7 +1631,7 @@ function stateDir() {
 // src/core/status-model.ts
 function buildDiscountSnapshot(now = /* @__PURE__ */ new Date(), document) {
   const st = buildStatus(
-    { source: "snapshot", models: bailianSnapshotModels(), fetchedAt: BAILIAN_SNAPSHOT_AT },
+    { source: "snapshot", models: [], fetchedAt: BAILIAN_SNAPSHOT_AT },
     now,
     void 0,
     document?.offers ?? []
@@ -1779,7 +1642,6 @@ function buildDiscountSnapshot(now = /* @__PURE__ */ new Date(), document) {
     windows: st.windows,
     offers: st.offers,
     discounts: st.discounts,
-    textModels: st.textModels,
     notices: st.notices
   };
 }
@@ -2100,7 +1962,7 @@ function toPanelData(merged, auth, fromCache) {
   const notices = merged.discount.notices.map((notice) => ({ kind: notice.kind, text: notice.text }));
   if (fromCache) notices.push({ kind: "cache", text: "\u5B9E\u65F6\u989D\u5EA6\u83B7\u53D6\u5931\u8D25 \xB7 \u663E\u793A\u6700\u8FD1\u4E00\u6B21\u7F13\u5B58\u5FEB\u7167" });
   return {
-    version: "0.3.0",
+    version: "0.3.1",
     fetchedAt: merged.updatedAt,
     auth,
     quota: merged.quota,
@@ -2123,7 +1985,7 @@ function failedSnapshot(now) {
 }
 function fallbackPanel() {
   return {
-    version: "0.3.0",
+    version: "0.3.1",
     fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
     auth: { state: "none", source: null, storage: "none" },
     quota: failedSnapshot(/* @__PURE__ */ new Date()),

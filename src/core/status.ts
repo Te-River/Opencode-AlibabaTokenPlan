@@ -2,11 +2,10 @@
 // 0.1.4：移除 Qoder 快照，优惠数据仅来自阿里云百炼 Token Plan。
 
 import type { CatalogSource, DiscountEntry, ModelEntry, OfferOrigin, OfferRule, OfferUnit, StatusFile, WindowView } from "./types";
-import { CREDITS_PER_YUAN, TOKEN_PLAN_TEXT_MODELS } from "./bailian-snapshot";
+import { CREDITS_PER_YUAN } from "./bailian-snapshot";
 import { catalogToOffers, mergeOffers } from "./merge";
 import { chineseDiscount } from "./discount-doc";
-import { windowState, fmtCountdown } from "./rules";
-
+import { windowState } from "./rules";
 export const STALE_AFTER_SEC = 600;
 
 export interface CatalogInput {
@@ -156,54 +155,6 @@ function buildDiscounts(offers: OfferRule[]): DiscountEntry[] {
   return out;
 }
 
-function pickPrice(prices: ModelEntry["prices"], type: string, band?: string) {
-  return prices.find((p) => p.type === type && (band ? p.band === band : !p.band || p.band === "standard"));
-}
-
-function creditsPerM(price: number): string {
-  const v = price * CREDITS_PER_YUAN;
-  return Number.isInteger(v) ? v.toLocaleString("en-US") : String(Number(v.toFixed(1)));
-}
-
-function buildTextModels(models: ModelEntry[], windows: WindowView[], now: Date): StatusFile["textModels"] {
-  return TOKEN_PLAN_TEXT_MODELS.map((name) => {
-    const m = models.find((x) => x.model === name) || models.find((x) => x.family === name);
-    let badge: StatusFile["textModels"][number]["badge"];
-    for (const w of windows) {
-      if (w.models.some((x) => x.model === name)) {
-        const ws = windowState(w, now);
-        badge = {
-          label: w.label,
-          countdown: ws.active
-            ? `${fmtCountdown(ws.minutesToNextBoundary)}后结束（${w.end}）`
-            : `${fmtCountdown(ws.minutesToNextBoundary)}后开始（${w.start}）`,
-        };
-        break;
-      }
-    }
-    if (!m) {
-      return { model: name, input: "—", cache: "—", output: "—", ...(badge ? { badge } : {}) };
-    }
-    const peakIn = pickPrice(m.prices, "input_token", "peak");
-    const offIn = pickPrice(m.prices, "input_token", "offpeak");
-    const stdIn = pickPrice(m.prices, "input_token");
-    const stdOut = pickPrice(m.prices, "output_token", "peak") || pickPrice(m.prices, "output_token");
-    const offOut = pickPrice(m.prices, "output_token", "offpeak");
-    const stdCache = pickPrice(m.prices, "input_token_cache", "peak") || pickPrice(m.prices, "input_token_cache") || pickPrice(m.prices, "input_token_cache_read");
-    const offCache = pickPrice(m.prices, "input_token_cache", "offpeak") || pickPrice(m.prices, "input_token_cache_read", "offpeak");
-    const dual = !!(peakIn && offIn);
-    const pair = (a?: { price: number }, b?: { price: number }) => a ? (b ? `${creditsPerM(a.price)} / ${creditsPerM(b.price)}` : creditsPerM(a.price)) : "—";
-    return {
-      model: name,
-      input: dual ? pair(peakIn, offIn) : pair(stdIn),
-      cache: dual ? pair(stdCache, offCache) : pair(stdCache),
-      output: dual ? pair(stdOut, offOut) : pair(stdOut),
-      ...(dual ? { bands: "峰/谷" as const } : {}),
-      ...(badge ? { badge } : {}),
-    };
-  });
-}
-
 function buildNotices(offers: OfferRule[], now: Date): StatusFile["notices"] {
   return offers
     .filter((r) => r.kind === "free-calls" || r.kind === "policy")
@@ -234,7 +185,6 @@ export function buildStatus(catalog: CatalogInput, now: Date = new Date(), quota
     windows,
     offers,
     discounts: buildDiscounts(offers),
-    textModels: buildTextModels(catalog.models, windows, now),
     quota: quota ?? { available: false, hint: "未授权 · 打开 /tokenplan 授权" },
     notices: buildNotices(offers, now),
   };
