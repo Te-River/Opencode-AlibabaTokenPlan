@@ -2148,7 +2148,7 @@ function toPanelData(merged, auth, fromCache) {
   if (fromCache) notices.push({ kind: "cache", text: "\u5B9E\u65F6\u989D\u5EA6\u83B7\u53D6\u5931\u8D25 \xB7 \u663E\u793A\u6700\u8FD1\u4E00\u6B21\u7F13\u5B58\u5FEB\u7167" });
   if (monthUsed !== null && credits.total === null) notices.push({ kind: "credits", text: "\u672A\u80FD\u786E\u5B9A\u5957\u9910\u603B\u70B9\u6570 \xB7 \u4EC5\u663E\u793A\u767E\u5206\u6BD4" });
   return {
-    version: "0.3.2",
+    version: "0.3.3",
     fetchedAt: merged.updatedAt,
     auth,
     quota: merged.quota,
@@ -2177,7 +2177,7 @@ function failedSnapshot(now) {
 }
 function fallbackPanel() {
   return {
-    version: "0.3.2",
+    version: "0.3.3",
     fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
     auth: { state: "none", source: null, storage: "none" },
     quota: failedSnapshot(/* @__PURE__ */ new Date()),
