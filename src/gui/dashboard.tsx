@@ -1,75 +1,86 @@
 /** @jsxImportSource solid-js */
-// Dashboard：Panel（紧凑）与 SettingsPage（含授权区）共用的同一个组件。
-// 数据全部来自 QuotaStore 的 DTO；这里不 import core、不碰 Node。
+// Dashboard：Desktop 面板与 Settings 页共用。视觉：卡片化、半透明层次、全部内联 style（深浅主题通用）。
+// 数据全部来自 QuotaStore 的 DTO；这里不 import core 运行时、不碰 Node。
 
 import { For, Show, createSignal } from "solid-js";
 import type { JSX } from "solid-js";
 import type { Context } from "@opencode/plugin/gui";
-import type { AdapterId, QuotaSource } from "../core/quota/types";
-import type { CredentialState } from "../core/quota/credentials";
+import type { AdapterId } from "../core/quota/types";
 import type { LoginPhase, QuotaPanelOffer } from "../shared/rpc";
 import type { QuotaStore } from "./store";
 import {
   PALETTE,
-  barSegments,
   clockText,
   consumedPercent,
   discountFolds,
   percent,
   remainingOf,
-  resetLabel,
-  segmentedBar,
   severityColor,
-  storageLabel,
+  shortDuration,
   tokenTotal,
-  usageBar,
 } from "./format";
 
-const MUTED: JSX.CSSProperties = { color: PALETTE.muted };
+const CARD: JSX.CSSProperties = {
+  margin: "0",
+  padding: "12px 14px",
+  "border-radius": "10px",
+  background: "rgba(127,127,127,0.10)",
+  border: "1px solid rgba(127,127,127,0.18)",
+};
 const MONO: JSX.CSSProperties = {
   "font-family": "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
-  "letter-spacing": "1px",
-  "white-space": "pre",
+  "letter-spacing": "0.2px",
 };
-const ROW_TITLE: JSX.CSSProperties = {
-  display: "flex",
-  "justify-content": "space-between",
-  "align-items": "baseline",
-  gap: "8px",
-  "margin-bottom": "2px",
-};
-const ERROR_BOX: JSX.CSSProperties = {
-  display: "flex",
+const BTN: JSX.CSSProperties = {
+  display: "inline-flex",
   "align-items": "center",
-  "justify-content": "space-between",
-  gap: "8px",
-  padding: "8px 10px",
+  "justify-content": "center",
   "border-radius": "6px",
-  border: `1px solid ${PALETTE.error}`,
-  color: PALETTE.error,
-};
-const LINK: JSX.CSSProperties = {
+  border: "1px solid rgba(127,127,127,0.35)",
+  background: "transparent",
   color: "inherit",
-  "text-decoration": "underline",
+  "font-size": "12px",
+  padding: "4px 10px",
   cursor: "pointer",
+  "white-space": "nowrap",
 };
-const COLUMN: JSX.CSSProperties = { display: "flex", "flex-direction": "column" };
-const WRAP: JSX.CSSProperties = { display: "flex", gap: "6px", "flex-wrap": "wrap" };
+const BTN_PRIMARY: JSX.CSSProperties = { ...BTN, background: "rgba(127,127,127,0.18)" };
+const TEXT_BTN: JSX.CSSProperties = {
+  border: "none",
+  background: "transparent",
+  color: "inherit",
+  opacity: 0.75,
+  "font-size": "12px",
+  padding: "0",
+  cursor: "pointer",
+  "text-decoration": "underline",
+  "white-space": "nowrap",
+};
+const PILL: JSX.CSSProperties = {
+  padding: "2px 8px",
+  "border-radius": "999px",
+  background: "rgba(127,127,127,0.18)",
+  "font-size": "12px",
+  "white-space": "nowrap",
+};
+const INPUT: JSX.CSSProperties = {
+  width: "100%",
+  "box-sizing": "border-box",
+  padding: "6px 8px",
+  "border-radius": "6px",
+  border: "1px solid rgba(127,127,127,0.35)",
+  background: "transparent",
+  color: "inherit",
+  "font-size": "12px",
+  outline: "none",
+};
+const ELLIPSIS: JSX.CSSProperties = {
+  "min-width": 0,
+  overflow: "hidden",
+  "text-overflow": "ellipsis",
+  "white-space": "nowrap",
+};
 
-const AUTH_STATE_LABEL: Record<CredentialState, string> = {
-  authorized: "已授权",
-  "awaiting-login": "等待登录",
-  "manual-needed": "需要手动授权",
-  expired: "凭证已过期",
-  none: "未授权",
-};
-const SOURCE_LABEL: Record<QuotaSource, string> = {
-  "browser-session": "浏览器会话",
-  firefox: "Firefox 会话",
-  manual: "手动粘贴",
-  bl: "百炼旁路",
-  cache: "本地缓存",
-};
 const ADAPTER_LABEL: Record<AdapterId, string> = {
   "cdp-own-profile": "启动浏览器登录",
   "firefox-sqlite": "读取 Firefox 会话",
@@ -82,6 +93,8 @@ const PHASE_LABEL: Record<LoginPhase, string> = {
   verifying: "正在校验凭证…",
   closing: "正在关闭浏览器…",
 };
+
+const MAX_OFFERS = 8;
 
 function isQwen(model: string): boolean {
   return model.toLowerCase().startsWith("qwen");
@@ -102,195 +115,321 @@ function orderedOffers(offers: readonly QuotaPanelOffer[]): QuotaPanelOffer[] {
   );
 }
 
-/** 一条「条 + 值 + 合计」：条按 █/▒/░ 分段上色，周期段颜色由 period-color 指定。 */
-function MeterLine(props: {
-  bar: string;
+interface OfferGroup {
+  key: string;
+  label: string;
+  window?: NonNullable<QuotaPanelOffer["window"]>;
+  links: string[];
+  offers: QuotaPanelOffer[];
+}
+
+/** 同一活动（label）+ 同一时段的模型归为一组：时段与来源只显示一次。 */
+function groupOffers(offers: readonly QuotaPanelOffer[]): OfferGroup[] {
+  const groups = new Map<string, OfferGroup>();
+  for (const offer of offers) {
+    const window = offer.window;
+    const key = `${offer.label}\u0000${window?.start ?? ""}\u0000${window?.end ?? ""}\u0000${window?.tz ?? ""}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = { key, label: offer.label ?? "", window, links: [], offers: [] };
+      groups.set(key, group);
+    }
+    group.offers.push(offer);
+    for (const link of offer.links ?? []) if (!group.links.includes(link)) group.links.push(link);
+    group.window ??= window;
+  }
+  return [...groups.values()];
+}
+
+function storageText(storage: "dpapi" | "session" | "none"): string {
+  if (storage === "dpapi") return "凭证已加密保存";
+  if (storage === "session") return "仅本次会话";
+  return "凭证未保存";
+}
+
+/** 三张指标卡的第二行：8px 圆角进度条，用 flex 子块表达 █（未用）/▒（周期）/░（已用），不用字符画。 */
+function MeterBar(props: {
+  usedPercent: number;
+  periodPercent?: number;
   periodColor?: string;
+}): JSX.Element {
+  const used = () => Math.min(100, Math.max(0, props.usedPercent));
+  const unused = () => 100 - used();
+  const period = () => {
+    if (props.periodPercent === undefined || !Number.isFinite(props.periodPercent)) return 0;
+    return Math.min(unused(), Math.max(0, props.periodPercent));
+  };
+  return (
+    <div
+      style={{
+        display: "flex",
+        height: "8px",
+        "border-radius": "999px",
+        overflow: "hidden",
+        background: "rgba(127,127,127,0.25)",
+      }}
+    >
+      <div style={{ width: `${unused() - period()}%`, background: "currentColor", opacity: 0.85 }} />
+      <Show when={period() > 0}>
+        <div style={{ width: `${period()}%`, background: props.periodColor ?? PALETTE.warning }} />
+      </Show>
+      <div style={{ flex: "1 1 auto", background: "rgba(127,127,127,0.42)" }} />
+    </div>
+  );
+}
+
+function MetricCard(props: {
+  label: string;
   value: string;
   valueColor?: string;
-  total?: string;
+  mutedValue?: boolean;
+  usedPercent?: number;
+  periodPercent?: number;
+  periodColor?: string;
+  footer?: string;
 }): JSX.Element {
   return (
-    <div style={{ display: "flex", "align-items": "baseline", gap: "8px", "flex-wrap": "wrap" }}>
-      <span style={MONO}>
-        <For each={barSegments(props.bar)}>
-          {(segment) => (
-            <span
-              style={{
-                color:
-                  segment.kind === "period" ? (props.periodColor ?? PALETTE.warning) : segment.kind === "used" ? PALETTE.muted : "inherit",
-              }}
-            >
-              {segment.text}
-            </span>
-          )}
-        </For>
-      </span>
-      <span style={{ color: props.valueColor ?? "inherit", "font-variant-numeric": "tabular-nums" }}>{props.value}</span>
-      <Show when={props.total}>
-        <span style={MUTED}>{props.total}</span>
+    <div style={CARD}>
+      <div style={{ display: "flex", "align-items": "baseline", "justify-content": "space-between", gap: "8px" }}>
+        <span style={{ "font-size": "13px", opacity: 0.65 }}>{props.label}</span>
+        <span
+          style={{
+            "font-size": props.mutedValue ? "13px" : "16px",
+            "font-weight": props.mutedValue ? "400" : "600",
+            color: props.valueColor ?? "inherit",
+            opacity: props.mutedValue ? 0.6 : 1,
+            "white-space": "nowrap",
+          }}
+        >
+          {props.value}
+        </span>
+      </div>
+      <Show when={props.usedPercent !== undefined}>
+        <div style={{ "margin-top": "8px" }}>
+          <MeterBar
+            usedPercent={props.usedPercent!}
+            periodPercent={props.periodPercent}
+            periodColor={props.periodColor}
+          />
+        </div>
+      </Show>
+      <Show when={props.footer}>
+        <div
+          style={{
+            "margin-top": "6px",
+            "font-size": "11px",
+            opacity: 0.55,
+            overflow: "hidden",
+            "text-overflow": "ellipsis",
+            "white-space": "nowrap",
+          }}
+        >
+          {props.footer}
+        </div>
       </Show>
     </div>
   );
 }
 
-function UsageSection(props: { store: QuotaStore }): JSX.Element {
+function EmptyCard(props: { title: string; message?: string }): JSX.Element {
+  return (
+    <div style={CARD}>
+      <div style={{ "font-size": "13px", "font-weight": "600" }}>{props.title}</div>
+      <Show when={props.message}>
+        <div style={{ "font-size": "12px", opacity: 0.6, "margin-top": "4px" }}>{props.message}</div>
+      </Show>
+    </div>
+  );
+}
+
+function UsageCards(props: { store: QuotaStore }): JSX.Element {
   const data = () => props.store.data();
-  const quota = () => data()?.quota;
-  const usage = () => data()?.usage;
-  const window = () => quota()?.window ?? null;
   const now = Date.now();
 
   return (
-    <section style={{ display: "flex", "flex-direction": "column", gap: "10px" }}>
-      <Show when={quota()} fallback={<div style={MUTED}>加载中…</div>}>
-        {(q) => (
-          <Show
-            when={q().ok}
-            fallback={
-              <div style={{ color: PALETTE.warning }}>
-                {q().error?.message ?? "未授权 · 打开 Token Plan 设置完成授权"}
-              </div>
-            }
-          >
-            <Show
-              when={window()}
-              fallback={<div style={MUTED}>{q().plan?.status ? `套餐 ${q().plan.status}` : "暂无月额度数据"}</div>}
-            >
-              {(w) => (
-                <div>
-                  <div style={ROW_TITLE}>
-                    <span>月额度</span>
-                    <span style={MUTED}>{resetLabel(w().resetAtMs, w().resetTime, now)}</span>
-                  </div>
-                  <MeterLine
-                    bar={usageBar(w().usedPercent, 16)}
-                    value={`剩 ${percent(remainingOf(w().usedPercent))}`}
-                    valueColor={severityColor(w().usedPercent)}
-                    total={tokenTotal(usage()?.monthTokens)}
-                  />
-                </div>
-              )}
-            </Show>
+    <Show when={data()} fallback={<EmptyCard title="加载中…" />}>
+      {(d) => {
+        const quota = d().quota;
+        if (!quota.ok) {
+          const unauthorized = quota.error?.kind === "unauthorized" || quota.source === null;
+          return <EmptyCard title={unauthorized ? "未授权" : "暂无数据"} message={quota.error?.message} />;
+        }
+        const w = quota.window;
+        if (!w) {
+          return (
+            <EmptyCard
+              title="暂无额度数据"
+              message={quota.plan?.status ? `套餐 ${quota.plan.status}` : undefined}
+            />
+          );
+        }
 
-            <Show when={window()}>
-              <div>
-                <div style={ROW_TITLE}>
-                  <span>近 7 天</span>
-                </div>
-                <Show
-                  when={usage()?.weekUsedPercent !== undefined}
-                  fallback={
-                    <div style={MUTED}>
-                      数据采集中{tokenTotal(usage()?.weekTokens) ? ` · ${tokenTotal(usage()?.weekTokens)}` : ""}
-                    </div>
-                  }
-                >
-                  <MeterLine
-                    bar={segmentedBar(window()?.usedPercent, usage()?.weekUsedPercent, 16)}
-                    periodColor={PALETTE.warning}
-                    value={consumedPercent(usage()?.weekUsedPercent)}
-                    total={tokenTotal(usage()?.weekTokens)}
-                  />
-                </Show>
-              </div>
-              <div>
-                <div style={ROW_TITLE}>
-                  <span>近 5 小时</span>
-                </div>
-                <Show
-                  when={usage()?.fiveHourUsedPercent !== undefined}
-                  fallback={
-                    <div style={MUTED}>
-                      数据采集中{tokenTotal(usage()?.fiveHourTokens) ? ` · ${tokenTotal(usage()?.fiveHourTokens)}` : ""}
-                    </div>
-                  }
-                >
-                  <MeterLine
-                    bar={segmentedBar(window()?.usedPercent, usage()?.fiveHourUsedPercent, 16)}
-                    periodColor={PALETTE.cyan}
-                    value={consumedPercent(usage()?.fiveHourUsedPercent)}
-                    total={tokenTotal(usage()?.fiveHourTokens)}
-                  />
-                </Show>
-              </div>
-            </Show>
-          </Show>
-        )}
-      </Show>
-    </section>
+        const usage = d().usage;
+        const monthTotal = tokenTotal(usage.monthTokens);
+        const weekday = usage.weekUsedPercent;
+        const fiveHour = usage.fiveHourUsedPercent;
+
+        const monthFooter = [
+          w.resetTime
+            ? `重置 ${w.resetTime.slice(0, 16)}`
+            : w.resetAtMs !== null
+              ? `重置 ${shortDuration(Math.max(0, w.resetAtMs - now))} 后`
+              : "",
+          monthTotal ? `合计 ${monthTotal}` : "",
+        ]
+          .filter(Boolean)
+          .join(" · ");
+
+        return (
+          <div style={{ display: "flex", "flex-direction": "column", gap: "10px" }}>
+            <MetricCard
+              label="月额度"
+              value={`剩 ${percent(remainingOf(w.usedPercent))}`}
+              valueColor={severityColor(w.usedPercent)}
+              usedPercent={w.usedPercent}
+              footer={monthFooter}
+            />
+            <MetricCard
+              label="近 7 天"
+              value={weekday === undefined ? "数据采集中" : consumedPercent(weekday)}
+              valueColor={weekday === undefined ? undefined : PALETTE.warning}
+              mutedValue={weekday === undefined}
+              usedPercent={weekday === undefined ? undefined : w.usedPercent}
+              periodPercent={weekday}
+              periodColor={PALETTE.warning}
+              footer={tokenTotal(usage.weekTokens) ? `合计 ${tokenTotal(usage.weekTokens)}` : undefined}
+            />
+            <MetricCard
+              label="近 5 小时"
+              value={fiveHour === undefined ? "数据采集中" : consumedPercent(fiveHour)}
+              valueColor={fiveHour === undefined ? undefined : PALETTE.cyan}
+              mutedValue={fiveHour === undefined}
+              usedPercent={fiveHour === undefined ? undefined : w.usedPercent}
+              periodPercent={fiveHour}
+              periodColor={PALETTE.cyan}
+              footer={tokenTotal(usage.fiveHourTokens) ? `合计 ${tokenTotal(usage.fiveHourTokens)}` : undefined}
+            />
+          </div>
+        );
+      }}
+    </Show>
   );
 }
 
 function DiscountSection(props: { ctx: Context; store: QuotaStore }): JSX.Element {
-  const offers = () => orderedOffers(props.store.data()?.offers ?? []);
-  const notices = () => props.store.data()?.notices ?? [];
+  const all = () => orderedOffers(props.store.data()?.offers ?? []);
+  const visible = () => all().slice(0, MAX_OFFERS);
+  const hidden = () => Math.max(0, all().length - MAX_OFFERS);
+  const groups = () => groupOffers(visible());
 
   return (
     <section style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
-      <div style={{ "font-weight": 600 }}>模型折扣</div>
-      <Show when={offers().length > 0} fallback={<div style={MUTED}>暂无折扣窗口数据</div>}>
-        <For each={offers()}>
-          {(offer) => (
-            <div style={{ display: "flex", "flex-direction": "column", gap: "2px" }}>
-              <div style={{ display: "flex", "align-items": "baseline", gap: "8px", "flex-wrap": "wrap" }}>
-                <span>{offer.label}</span>
-                <span style={{ color: PALETTE.warning }}>{discountFolds(offer.factor)}</span>
-                <Show when={offer.baseFactor !== undefined}>
-                  <span style={MUTED}>原价 {discountFolds(offer.baseFactor)}</span>
-                </Show>
-              </div>
-              <div style={MUTED}>{offer.model}</div>
-              <Show when={offer.window}>
-                {(w) => (
-                  <div style={MUTED}>
-                    {w().start}–{w().end} · {w().tz}
-                  </div>
-                )}
-              </Show>
-              <Show when={offer.note}>
-                <div style={MUTED}>{offer.note}</div>
-              </Show>
-              <Show when={(offer.links ?? []).length > 0}>
-                <div style={{ display: "flex", gap: "10px", "flex-wrap": "wrap" }}>
-                  <For each={offer.links ?? []}>
-                    {(link, index) => (
-                      <a style={LINK} onClick={() => props.ctx.system.openExternal(link)}>
-                        官方说明{(offer.links ?? []).length > 1 ? ` ${index() + 1}` : ""}
+      <div style={{ display: "flex", "align-items": "baseline", "justify-content": "space-between", gap: "8px" }}>
+        <span style={{ "font-size": "13px", "font-weight": "600" }}>模型折扣</span>
+        <span style={{ "font-size": "11px", opacity: 0.55 }}>qwen 优先</span>
+      </div>
+      <Show
+        when={visible().length > 0}
+        fallback={<div style={{ "font-size": "11px", opacity: 0.55 }}>暂无折扣窗口数据</div>}
+      >
+        <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
+          <For each={groups()}>
+            {(group) => (
+              <div style={{ display: "flex", "flex-direction": "column", gap: "8px", "min-width": 0 }}>
+                <For each={group.offers}>
+                  {(offer, index) => (
+                    <div style={{ display: "flex", "align-items": "center", gap: "8px", "min-width": 0 }}>
+                      <span
+                        style={{
+                          ...MONO,
+                          "font-size": "13px",
+                          flex: "1 1 auto",
+                          "min-width": 0,
+                          overflow: "hidden",
+                          "text-overflow": "ellipsis",
+                          "white-space": "nowrap",
+                        }}
+                      >
+                        {offer.model}
+                      </span>
+                      <Show when={offer.factor !== undefined}>
+                        <span style={PILL}>{discountFolds(offer.factor)}</span>
+                      </Show>
+                      <Show when={index() === 0 ? group.window : undefined}>
+                        {(window) => (
+                          <span style={{ "font-size": "11px", opacity: 0.55, "white-space": "nowrap" }}>
+                            {window().start}–{window().end}
+                          </span>
+                        )}
+                      </Show>
+                    </div>
+                  )}
+                </For>
+                <Show when={group.links.length > 0 || group.label.length > 0}>
+                  <Show
+                    when={group.links[0]}
+                    fallback={<span style={{ "font-size": "11px", opacity: 0.55 }}>官方文档 · {group.label}</span>}
+                  >
+                    {(link) => (
+                      <a
+                        style={{
+                          "font-size": "11px",
+                          opacity: 0.55,
+                          "text-decoration": "underline",
+                          cursor: "pointer",
+                          overflow: "hidden",
+                          "text-overflow": "ellipsis",
+                          "white-space": "nowrap",
+                        }}
+                        onClick={() => props.ctx.system.openExternal(link())}
+                      >
+                        官方文档{group.label ? ` · ${group.label}` : ""}
                       </a>
                     )}
-                  </For>
-                </div>
-              </Show>
-            </div>
-          )}
-        </For>
-      </Show>
-      <Show when={notices().length > 0}>
-        <div style={{ display: "flex", "flex-direction": "column", gap: "2px" }}>
-          <For each={notices()}>{(notice) => <div style={MUTED}>{notice.text}</div>}</For>
+                  </Show>
+                </Show>
+              </div>
+            )}
+          </For>
         </div>
+        <Show when={hidden() > 0}>
+          <div style={{ "font-size": "11px", opacity: 0.55 }}>还有 {hidden()} 项</div>
+        </Show>
       </Show>
     </section>
   );
 }
 
-function AuthSection(props: { ctx: Context; store: QuotaStore }): JSX.Element {
-  const ui = props.ctx.ui;
+export function AuthorizationPanel(props: { store: QuotaStore; heading?: boolean }): JSX.Element {
   const [showAdapters, setShowAdapters] = createSignal(false);
+  const [showCookie, setShowCookie] = createSignal(false);
   const [cookie, setCookie] = createSignal("");
 
   const auth = () => props.store.data()?.auth;
-  const version = () => props.store.data()?.version;
   const login = () => props.store.login();
   const authorized = () => auth()?.state === "authorized";
 
   function onAuthorize(): void {
+    setShowCookie(false);
     setShowAdapters(true);
     void props.store.detect();
   }
 
+  // 重新授权：先清旧凭证，再拉本次真实适配器；不要求用户先去设置页。
+  async function onReauthorize(): Promise<void> {
+    setShowCookie(false);
+    setShowAdapters(false);
+    await props.store.forget();
+    await props.store.detect();
+    setShowAdapters(true);
+  }
+
   function onPickAdapter(adapter: AdapterId): void {
+    if (adapter === "manual-paste") {
+      setShowAdapters(false);
+      setShowCookie(true);
+      return;
+    }
     setShowAdapters(false);
     void props.store.startLogin(adapter);
   }
@@ -302,87 +441,150 @@ function AuthSection(props: { ctx: Context; store: QuotaStore }): JSX.Element {
   }
 
   return (
-    <section style={{ display: "flex", "flex-direction": "column", gap: "10px" }}>
-      <div style={{ "font-weight": 600 }}>授权</div>
-      <div style={{ display: "flex", "flex-direction": "column", gap: "2px" }}>
-        <div>
-          状态：{auth() ? AUTH_STATE_LABEL[auth()!.state] : "读取中…"}
-          <Show when={auth()?.source}>
-            {(source) => <span style={MUTED}> · 来源 {SOURCE_LABEL[source()]}</span>}
-          </Show>
-          <Show when={auth()}>
-            {(value) => <span style={MUTED}> · {storageLabel(value().storage)}</span>}
-          </Show>
-        </div>
-        <div style={MUTED}>版本 v{version() ?? "—"} · 凭证永不显示在界面上</div>
-      </div>
-
-      <Show when={props.store.authError()}>
-        {(message) => <div style={{ color: PALETTE.error }}>{message()}</div>}
+    <section style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
+      <Show when={props.heading !== false}>
+        <div style={{ "font-size": "13px", "font-weight": "600" }}>授权</div>
       </Show>
 
-      <Show when={login()} fallback={null}>
+      <Show when={login()}>
         {(state) => (
-          <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap" }}>
-            <span>{PHASE_LABEL[state().phase ?? "waiting-login"]}</span>
-            <Show when={state().secondsLeft !== undefined}>
-              <span style={MUTED}>约 {state().secondsLeft}s 后超时</span>
-            </Show>
-            <ui.Button size="small" variant="ghost" onClick={() => void props.store.cancelLogin()}>
+          <div
+            style={{
+              ...CARD,
+              display: "flex",
+              "align-items": "center",
+              "justify-content": "space-between",
+              gap: "8px",
+            }}
+          >
+            <div style={{ display: "flex", "flex-direction": "column", gap: "2px", "min-width": 0 }}>
+              <span style={{ "font-size": "12px" }}>{PHASE_LABEL[state().phase ?? "waiting-login"]}</span>
+              <Show when={state().secondsLeft !== undefined}>
+                <span style={{ "font-size": "11px", opacity: 0.55 }}>约 {state().secondsLeft}s 后超时</span>
+              </Show>
+            </div>
+            <button type="button" style={BTN} onClick={() => void props.store.cancelLogin()}>
               取消
-            </ui.Button>
+            </button>
           </div>
         )}
       </Show>
 
-      <Show when={!login()}>
-        <div style={{ display: "flex", gap: "8px", "flex-wrap": "wrap" }}>
-          <ui.Button variant="contrast" size="small" onClick={onAuthorize} busy={props.store.busy()} disabled={props.store.busy()}>
-            {authorized() ? "重新授权" : "授权"}
-          </ui.Button>
-          <Show when={(auth()?.state ?? "none") !== "none"}>
-            <ui.Button variant="danger" size="small" onClick={() => void props.store.forget()} disabled={props.store.busy()}>
-              退出登录
-            </ui.Button>
-          </Show>
-        </div>
-      </Show>
-
-      <Show when={showAdapters()}>
-        <div style={COLUMN}>
-          <div style={{ ...MUTED, "margin-bottom": "6px" }}>选择授权方式：</div>
-          <div style={WRAP}>
-            <For each={props.store.detection()?.adapters ?? []}>
-              {(adapter) => (
-                <ui.Button size="small" variant="neutral" onClick={() => onPickAdapter(adapter)} disabled={props.store.busy()}>
-                  {ADAPTER_LABEL[adapter] ?? adapter}
-                  {props.store.detection()?.preferred === adapter ? "（推荐）" : ""}
-                </ui.Button>
-              )}
-            </For>
+      <Show when={!login() && authorized()}>
+        <div style={CARD}>
+          <div style={{ ...ELLIPSIS, "font-size": "12px", opacity: 0.75 }}>
+            已授权 · {auth()?.source ?? "—"} · {storageText(auth()!.storage)}
           </div>
-          <Show when={(props.store.detection()?.adapters ?? []).length === 0}>
-            <div style={{ ...MUTED, "margin-top": "6px" }}>未检测到可用浏览器，请使用下方粘贴 Cookie。</div>
-          </Show>
+          <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap", "margin-top": "8px" }}>
+            <button type="button" style={BTN_PRIMARY} onClick={() => void onReauthorize()} disabled={props.store.busy()}>
+              {props.store.busy() ? "处理中…" : "重新授权"}
+            </button>
+            <button type="button" style={BTN} onClick={() => void props.store.forget()} disabled={props.store.busy()}>
+              退出登录
+            </button>
+          </div>
         </div>
       </Show>
 
-      <div style={{ display: "flex", "flex-direction": "column", gap: "6px" }}>
-        <ui.TextInput
-          label="粘贴控制台 Cookie（不回显）"
-          type="password"
-          value={cookie()}
-          onInput={setCookie}
-          onSubmit={submitCookie}
-          disabled={props.store.busy()}
-        />
-        <div>
-          <ui.Button size="small" variant="neutral" onClick={submitCookie} disabled={props.store.busy()}>
-            提交 Cookie
-          </ui.Button>
+      <Show when={!login() && !authorized()}>
+        <div style={CARD}>
+          <div style={{ "font-size": "13px", "font-weight": "600" }}>
+            {auth()?.state === "expired" ? "授权已过期" : "未授权"}
+          </div>
+          <div style={{ "font-size": "12px", opacity: 0.6, "margin-top": "4px", "line-height": "1.45" }}>
+            授权后读取百炼 Token Plan 额度与折扣；凭证只保存在本机，不回显。
+          </div>
+          <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap", "margin-top": "8px" }}>
+            <button type="button" style={BTN_PRIMARY} onClick={onAuthorize} disabled={props.store.busy()}>
+              {props.store.busy() ? "授权中…" : "授权"}
+            </button>
+            <button type="button" style={BTN} onClick={() => setShowCookie((value) => !value)}>
+              粘贴 Cookie
+            </button>
+          </div>
+
+          <Show when={showAdapters()}>
+            <div style={{ display: "flex", "flex-direction": "column", gap: "6px", "margin-top": "8px" }}>
+              <div style={{ "font-size": "11px", opacity: 0.55 }}>选择授权方式：</div>
+              <div style={{ display: "flex", gap: "6px", "flex-wrap": "wrap" }}>
+                <For each={props.store.detection()?.adapters ?? []}>
+                  {(adapter) => (
+                    <button type="button" style={BTN} onClick={() => onPickAdapter(adapter)} disabled={props.store.busy()}>
+                      {ADAPTER_LABEL[adapter] ?? adapter}
+                      {props.store.detection()?.preferred === adapter ? "（推荐）" : ""}
+                    </button>
+                  )}
+                </For>
+              </div>
+              <Show when={(props.store.detection()?.adapters ?? []).length === 0}>
+                <div style={{ "font-size": "11px", opacity: 0.55 }}>未检测到可用浏览器，请使用粘贴 Cookie。</div>
+              </Show>
+            </div>
+          </Show>
+
+          <Show when={showCookie()}>
+            <div style={{ display: "flex", "flex-direction": "column", gap: "6px", "margin-top": "8px" }}>
+              <input
+                type="password"
+                autocomplete="off"
+                placeholder="粘贴控制台 Cookie（不回显）"
+                value={cookie()}
+                onInput={(event) => setCookie(event.currentTarget.value)}
+                style={INPUT}
+                disabled={props.store.busy()}
+              />
+              <div>
+                <button type="button" style={BTN} onClick={submitCookie} disabled={props.store.busy()}>
+                  提交 Cookie
+                </button>
+              </div>
+            </div>
+          </Show>
+
+          <Show when={props.store.authError()}>
+            {(message) => (
+              <div style={{ "font-size": "12px", color: PALETTE.error, "margin-top": "8px" }}>{message()}</div>
+            )}
+          </Show>
+        </div>
+      </Show>
+    </section>
+  );
+}
+
+function Header(props: { store: QuotaStore; mode: "panel" | "settings" }): JSX.Element {
+  const data = () => props.store.data();
+  const source = () => data()?.auth.source ?? data()?.quota.source ?? "—";
+  const refreshing = () => props.store.refreshing();
+
+  return (
+    <div style={{ display: "flex", "align-items": "flex-start", "justify-content": "space-between", gap: "12px" }}>
+      <div style={{ "min-width": 0 }}>
+        <Show when={props.mode === "panel"}>
+          <div style={{ "font-size": "18px", "font-weight": "600", "line-height": "1.2" }}>Token Plan</div>
+        </Show>
+        <div
+          style={{
+            "font-size": "12px",
+            opacity: 0.6,
+            "margin-top": props.mode === "panel" ? "2px" : "0",
+            overflow: "hidden",
+            "text-overflow": "ellipsis",
+            "white-space": "nowrap",
+          }}
+        >
+          v{data()?.version ?? "—"} · 数据源 {source()} · {data() ? clockText(data()!.fetchedAt) : "—"}
         </div>
       </div>
-    </section>
+      <button
+        type="button"
+        onClick={() => void props.store.refresh(true)}
+        disabled={refreshing()}
+        style={{ ...BTN, opacity: refreshing() ? 0.5 : 1, cursor: refreshing() ? "default" : "pointer" }}
+      >
+        {refreshing() ? "刷新中…" : "刷新"}
+      </button>
+    </div>
   );
 }
 
@@ -393,57 +595,51 @@ export interface DashboardProps {
 }
 
 export function Dashboard(props: DashboardProps): JSX.Element {
-  const ui = props.ctx.ui;
-
   return (
     <div
       style={{
         display: "flex",
         "flex-direction": "column",
-        gap: props.mode === "panel" ? "12px" : "18px",
-        "font-size": props.mode === "panel" ? "12px" : "13px",
+        gap: "12px",
+        width: "100%",
+        "max-width": "560px",
+        margin: "0 auto",
+        padding: props.mode === "panel" ? "16px 18px 24px" : "0",
+        "min-width": 0,
+        "box-sizing": "border-box",
+        "overflow-x": "hidden",
+        "font-size": "13px",
+        color: "inherit",
       }}
     >
-      <Show when={props.mode === "panel"}>
-        <div style={{ display: "flex", "align-items": "center", "justify-content": "space-between", gap: "8px" }}>
-          <span style={{ "font-weight": 600 }}>Token Plan</span>
-          <ui.Button size="small" variant="ghost" onClick={() => void props.store.refresh(true)} busy={props.store.refreshing()}>
-            刷新
-          </ui.Button>
-        </div>
-      </Show>
+      <Header store={props.store} mode={props.mode} />
 
       <Show when={props.store.error()}>
         {(message) => (
-          <div style={ERROR_BOX}>
-            <span>Server 未连接：{message()}</span>
-            <ui.Button size="small" variant="neutral" onClick={() => void props.store.refresh(true)}>
+          <div
+            style={{
+              ...CARD,
+              "border-color": PALETTE.error,
+              display: "flex",
+              "align-items": "center",
+              "justify-content": "space-between",
+              gap: "8px",
+            }}
+          >
+            <span style={{ "font-size": "12px", color: PALETTE.error, "min-width": 0 }}>
+              Server 未连接：{message()}
+            </span>
+            <button type="button" style={BTN} onClick={() => void props.store.refresh(true)}>
               重试
-            </ui.Button>
+            </button>
           </div>
         )}
       </Show>
 
-      <UsageSection store={props.store} />
+      <UsageCards store={props.store} />
       <DiscountSection ctx={props.ctx} store={props.store} />
 
-      <Show when={props.mode === "panel" && props.store.data() !== null && !props.store.data()!.quota.ok}>
-        <ui.Button size="small" variant="neutral" onClick={() => props.ctx.layout.settings("tokenplan")}>
-          打开设置授权
-        </ui.Button>
-      </Show>
-
-      <Show when={props.mode === "settings"}>
-        <AuthSection ctx={props.ctx} store={props.store} />
-      </Show>
-
-      <Show when={props.store.data()}>
-        {(value) => (
-          <div style={MUTED}>
-            更新于 {clockText(value().fetchedAt)} · v{value().version}
-          </div>
-        )}
-      </Show>
+      <Show when={props.store.data()}>{() => <AuthorizationPanel store={props.store} />}</Show>
     </div>
   );
 }

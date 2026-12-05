@@ -4,7 +4,7 @@
 // 这里只 import @opencode/plugin/gui 与 solid-js；数据一律走 QuotaRpc（serve 端由 A 实现）。
 
 import { Command, Panel, Plugin, SettingsPage } from "@opencode/plugin/gui";
-import { Dashboard } from "./dashboard";
+import { AuthorizationPanel, Dashboard } from "./dashboard";
 import { createQuotaStore } from "./store";
 
 const PANEL_ID = "dashboard";
@@ -53,7 +53,41 @@ export default Plugin.define({
       },
     });
 
+    // 快捷授权：命令面板 / mod+shift+t 直接弹出授权窗口，复用面板同一份 store 与授权组件。
+    const disposeAuthorize = ctx.add(Command, {
+      id: "authorize",
+      title: "Token Plan 授权",
+      description: "打开 Token Plan 面板并授权",
+      group: "Token Plan",
+      bind: "mod+shift+t",
+      suggested: true,
+      run: () => {
+        ctx.dialogs.open((dialog) => (
+          <ctx.ui.Dialog
+            title="Token Plan 授权"
+            description="授权状态、重新授权与粘贴 Cookie"
+            size="normal"
+            closable={true}
+            footer={
+              <ctx.ui.Button
+                variant="neutral"
+                onClick={() => {
+                  dialog.close();
+                  void store.refresh(true);
+                }}
+              >
+                关闭
+              </ctx.ui.Button>
+            }
+          >
+            <AuthorizationPanel store={store} heading={false} />
+          </ctx.ui.Dialog>
+        ));
+      },
+    });
+
     return () => {
+      disposeAuthorize();
       disposeCommand();
       disposeSettings();
       disposePanel();
