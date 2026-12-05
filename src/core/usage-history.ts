@@ -18,6 +18,8 @@ export interface PeriodUsage {
   usedPercent: number; // 窗口内增量，≥0
   since: number | null; // 窗口内最早样本时刻；无样本 = null
   samples: number; // 窗口内样本数
+  /** 本期起点已用百分比（窗口内最早一条样本）；无样本 = null。周期条从这里起画。 */
+  startUsedPercent: number | null;
 }
 
 const SCHEMA_VERSION = 1;
@@ -99,7 +101,7 @@ export function generationSample(snapshot: Pick<QuotaSnapshot, "ok" | "fetchedAt
 export function periodUsage(history: UsageSample[], nowMs: number, windowMs: number): PeriodUsage {
   const sinceMs = nowMs - windowMs;
   const inWindow = history.filter((s) => s.at >= sinceMs && s.at <= nowMs);
-  if (inWindow.length === 0) return { usedPercent: 0, since: null, samples: 0 };
+  if (inWindow.length === 0) return { usedPercent: 0, since: null, samples: 0, startUsedPercent: null };
   let first = inWindow[0];
   let last = inWindow[0];
   for (const s of inWindow) {
@@ -108,5 +110,5 @@ export function periodUsage(history: UsageSample[], nowMs: number, windowMs: num
   }
   // 保留 4 位小数：<0.01% 的真实增量不能被抹成 0（条上至少要画 1 格叠加段），显示层再定小数位。
   const delta = Math.round(Math.max(0, last.usedPercent - first.usedPercent) * 1e4) / 1e4;
-  return { usedPercent: delta, since: first.at, samples: inWindow.length };
+  return { usedPercent: delta, since: first.at, samples: inWindow.length, startUsedPercent: first.usedPercent };
 }

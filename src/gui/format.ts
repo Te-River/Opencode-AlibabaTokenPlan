@@ -34,9 +34,14 @@ export function percent(value: number | null | undefined): string {
   return `${value.toFixed(1)}%`;
 }
 
+/** 一位小数收敛：条宽与百分比文案共用，避免浮点尾巴（90.1 + 1.6 → 8.299999…）。 */
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
 /** 剩余百分比一律由已用推导：round1(100 − used)，避免「已用 84.0 + 剩 15.9 = 99.9」。 */
 export function remainingOf(usedPercent: number): number {
-  return Math.round((100 - usedPercent) * 10) / 10;
+  return round1(100 - usedPercent);
 }
 
 /** 月额度条：`█` 未用（实心亮色）在左，`░` 已用（虚、灰）在右。 */
@@ -93,6 +98,33 @@ export function segmentedBar(
   const wanted = period > 0 ? Math.max(1, Math.round((period / 100) * width)) : 0;
   const span = Math.min(width - unused, wanted);
   return "█".repeat(unused) + "▒".repeat(span) + "░".repeat(width - unused - span);
+}
+
+/** 百分比裁到 0–100；null/undefined/NaN 一律按 0（没有数据就不画填充）。 */
+function clampPercent(value: number | null | undefined): number {
+  if (value === null || value === undefined || !Number.isFinite(value)) return 0;
+  return Math.min(100, Math.max(0, value));
+}
+
+/**
+ * 当前剩余百分比（一位小数）：月额度条白段与周期条白段共用，保证两处长度/起点完全一致，
+ * 且与月额度主数值 `remainingOf` 同口径。
+ */
+export function remainingShare(usedPercent: number | null | undefined): number {
+  return round1(100 - clampPercent(usedPercent));
+}
+
+/**
+ * 周期条分段宽度（%）：白 `remaining` 0→R、彩 `period` R→R+P、`track` 空轨 R+P→100。
+ * R = 当前剩余（与月额度条同源），P = 本期消耗；P 缺失（无样本）按 0，且 R+P 不越过 100。
+ */
+export function periodBarSegments(
+  remainingPercent: number | null | undefined,
+  periodPercent: number | null | undefined,
+): { remaining: number; period: number; track: number } {
+  const remaining = round1(clampPercent(remainingPercent));
+  const period = Math.min(round1(clampPercent(periodPercent)), round1(100 - remaining));
+  return { remaining, period, track: round1(100 - remaining - period) };
 }
 
 /** 点数千分位（整数、无单位）。 */

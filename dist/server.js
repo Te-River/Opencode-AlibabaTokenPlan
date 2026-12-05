@@ -2028,7 +2028,7 @@ function generationSample(snapshot, now) {
 function periodUsage(history, nowMs, windowMs) {
   const sinceMs = nowMs - windowMs;
   const inWindow = history.filter((s) => s.at >= sinceMs && s.at <= nowMs);
-  if (inWindow.length === 0) return { usedPercent: 0, since: null, samples: 0 };
+  if (inWindow.length === 0) return { usedPercent: 0, since: null, samples: 0, startUsedPercent: null };
   let first = inWindow[0];
   let last = inWindow[0];
   for (const s of inWindow) {
@@ -2036,7 +2036,7 @@ function periodUsage(history, nowMs, windowMs) {
     if (s.at >= last.at) last = s;
   }
   const delta = Math.round(Math.max(0, last.usedPercent - first.usedPercent) * 1e4) / 1e4;
-  return { usedPercent: delta, since: first.at, samples: inWindow.length };
+  return { usedPercent: delta, since: first.at, samples: inWindow.length, startUsedPercent: first.usedPercent };
 }
 
 // src/server/status.ts
@@ -2117,7 +2117,10 @@ function toPanelData(merged, auth, fromCache) {
     ...monthUsed !== null ? { monthConsumedPercent: monthUsed } : {},
     ...merged.usagePeriods ? {
       weekUsedPercent: merged.usagePeriods.week.usedPercent,
-      fiveHourUsedPercent: merged.usagePeriods.fiveHour.usedPercent
+      fiveHourUsedPercent: merged.usagePeriods.fiveHour.usedPercent,
+      // 起点是窗口内最早那条本地样本，不是「当前月度剩余」：周期条才有可解释的底
+      weekStartUsedPercent: merged.usagePeriods.week.startUsedPercent,
+      fiveHourStartUsedPercent: merged.usagePeriods.fiveHour.startUsedPercent
     } : {},
     resetTime: merged.quota.window?.resetTime ?? null,
     resetAtMs: merged.quota.window?.resetAtMs ?? null

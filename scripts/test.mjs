@@ -602,6 +602,22 @@ test("sidebarLines：总量为 0 的加购不占行，正数总量才显示", ()
   assert.deepEqual(sidebarLines(positive, now.getTime()), ["加购剩余 1,800 credits"]);
 });
 
+test("periodUsage：起点取窗口内最早样本（周期条的底），无样本为 null", () => {
+  const history = [
+    { at: 1_000, usedPercent: 8.8, remainingPercent: 91.2 },
+    { at: 2_000, usedPercent: 9.1, remainingPercent: 90.9 },
+    { at: 3_000, usedPercent: 9.5, remainingPercent: 90.5 },
+  ];
+  const week = periodUsage(history, 3_000, 7 * 86_400_000);
+  assert.equal(week.startUsedPercent, 8.8);
+  assert.ok(Math.abs(week.usedPercent - 0.7) < 1e-9, String(week.usedPercent));
+  assert.equal(week.samples, 3);
+  // 5 小时窗口只覆盖最后两条 → 起点跟着变成 9.1
+  const five = periodUsage(history, 3_000, 1_500);
+  assert.equal(five.startUsedPercent, 9.1);
+  assert.deepEqual(periodUsage([], 3_000, 86_400_000), { usedPercent: 0, since: null, samples: 0, startUsedPercent: null });
+});
+
 // ═════════════════ 官方表序 / 档位限额 / 点数（服务端精确值）/ 帧代次 ═════════════════
 
 test("官方文档：modelOrder = 「支持的模型」表出现序，夜间段落的名字不插队", () => {
@@ -749,6 +765,8 @@ test("server 一帧：月额度 / 周期 / 点数同代；5s 内命中缓存整�
     server.invalidateQuotaPanel();
     const first = await server.getQuotaPanel(true, deps);
     assert.equal(first.usage.monthConsumedPercent, 8.2);
+    assert.equal(first.usage.weekStartUsedPercent, 8.2); // 只有一条样本：起点即当前值
+    assert.equal(first.usage.fiveHourStartUsedPercent, 8.2);
     assert.equal(first.monthCreditsExact, false); // 服务端没给点数 → 文档档位兜底
     assert.equal(first.credits.total, 45000);
     assert.equal(first.credits.used, 3690);
@@ -777,6 +795,8 @@ test("server 一帧：月额度 / 周期 / 点数同代；5s 内命中缓存整�
     assert.equal(quotaCalls, 2);
     assert.equal(next.usage.monthConsumedPercent, 8.3); // 月额度与周期一起换代
     assert.equal(next.usage.weekUsedPercent, 0.1); // 8.2 → 8.3；植入的 30% 已按代次丢弃
+    assert.equal(next.usage.weekStartUsedPercent, 8.2); // 周期条的底 = 窗口内最早样本
+    assert.equal(next.usage.fiveHourStartUsedPercent, 8.2);
     assert.equal(next.credits.used, 3735);
     assert.equal(next.credits.remaining, 41265);
     // 周期点数只跟本地差值走（0.1% × 45000 = 45）：上面 token 序列极端不等，点数照旧不变
@@ -831,10 +851,12 @@ test("usage-history：三条采样差分出近 7 天 72.6%、近 5h 42.6%，无�
   assert.equal(week.usedPercent, 72.6);
   assert.equal(week.since, SERIES_NOW - 6 * DAY_MS);
   assert.equal(week.samples, 3);
+  assert.equal(week.startUsedPercent, 10); // 7 天窗口的底 = 六天前那条样本
   const fiveHour = periodUsage(history, SERIES_NOW, 5 * HOUR_MS);
   assert.equal(fiveHour.usedPercent, 42.6);
   assert.equal(fiveHour.samples, 2);
-  assert.deepEqual(periodUsage([], SERIES_NOW, 7 * DAY_MS), { usedPercent: 0, since: null, samples: 0 });
+  assert.equal(fiveHour.startUsedPercent, 40);
+  assert.deepEqual(periodUsage([], SERIES_NOW, 7 * DAY_MS), { usedPercent: 0, since: null, samples: 0, startUsedPercent: null });
   // 额度重置让「已用」回退时，增量不得为负
   const reset = periodUsage(
     [{ at: SERIES_NOW - 1000, usedPercent: 80, remainingPercent: 20 }, { at: SERIES_NOW, usedPercent: 2, remainingPercent: 98 }],

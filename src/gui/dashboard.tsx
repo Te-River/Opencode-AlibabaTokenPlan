@@ -16,7 +16,9 @@ import {
   creditsPair,
   discountFolds,
   percent,
+  periodBarSegments,
   remainingOf,
+  remainingShare,
   severityColor,
   shortDuration,
   tokenTotal,
@@ -170,34 +172,41 @@ function storageText(storage: "dpapi" | "session" | "none"): string {
   return "凭证未保存";
 }
 
-/** 三张指标卡的第二行：8px 圆角进度条，用 flex 子块表达 █（未用）/▒（周期）/░（已用），不用字符画。 */
-function MeterBar(props: {
-  usedPercent: number;
-  periodPercent?: number;
-  periodColor?: string;
-}): JSX.Element {
-  const used = () => Math.min(100, Math.max(0, props.usedPercent));
-  const unused = () => 100 - used();
-  const period = () => {
-    if (props.periodPercent === undefined || !Number.isFinite(props.periodPercent)) return 0;
-    return Math.min(unused(), Math.max(0, props.periodPercent));
-  };
+/** 三张指标卡的第二行：8px 圆角进度条，用 flex 子块表达填充，不用字符画。 */
+const BAR_TRACK: JSX.CSSProperties = {
+  display: "flex",
+  width: "100%",
+  height: "8px",
+  "border-radius": "999px",
+  overflow: "hidden",
+  background: "rgba(127,127,127,0.25)",
+};
+/** 月额度条右段（已用）的灰；周期条空轨直接用 BAR_TRACK 底色。 */
+const BAR_USED = "rgba(127,127,127,0.42)";
+
+/** 月额度条：白「未用」0→R（currentColor）+ 灰「已用」R→100。画法保持不变。 */
+function MeterBar(props: { usedPercent: number }): JSX.Element {
   return (
-    <div
-      style={{
-        display: "flex",
-        width: "100%",
-        height: "8px",
-        "border-radius": "999px",
-        overflow: "hidden",
-        background: "rgba(127,127,127,0.25)",
-      }}
-    >
-      <div style={{ width: `${unused() - period()}%`, background: "currentColor", opacity: 0.85 }} />
-      <Show when={period() > 0}>
-        <div style={{ width: `${period()}%`, background: props.periodColor ?? PALETTE.warning }} />
+    <div style={BAR_TRACK}>
+      <div style={{ width: `${remainingShare(props.usedPercent)}%`, background: "currentColor", opacity: 0.85 }} />
+      <div style={{ flex: "1 1 auto", background: BAR_USED }} />
+    </div>
+  );
+}
+
+/**
+ * 周期条：白 0→R（与月额度条同一剩余、同一色、同一长度）→ 彩段 R→R+P（本期消耗，紧贴白段右端）
+ * → 空轨 R+P→100。白+彩 = 本期开始那一刻的剩余；本期无样本（P 为 null）就只剩白 + 空轨。
+ */
+function PeriodBar(props: { remaining: number; period: number | null | undefined; periodColor: string }): JSX.Element {
+  const seg = () => periodBarSegments(props.remaining, props.period);
+  return (
+    <div style={BAR_TRACK}>
+      <div style={{ width: `${seg().remaining}%`, background: "currentColor", opacity: 0.85 }} />
+      <Show when={seg().period > 0}>
+        <div style={{ width: `${seg().period}%`, background: props.periodColor }} />
       </Show>
-      <div style={{ flex: "1 1 auto", background: "rgba(127,127,127,0.42)" }} />
+      <div style={{ flex: "1 1 auto" }} />
     </div>
   );
 }
@@ -207,9 +216,10 @@ function MetricCard(props: {
   value: string;
   valueColor?: string;
   mutedValue?: boolean;
+  /** 月额度条：本月已用%（左亮右灰）。 */
   usedPercent?: number;
-  periodPercent?: number;
-  periodColor?: string;
+  /** 周期条（近 7 天 / 近 5 小时）：白段与月额度条同源 `remaining`，彩段只画本期新增 `percent`。 */
+  period?: { remaining: number; percent: number | null | undefined; color: string };
   /** 进度条下方一行：左（重置 / 合计 Token）、右（点数，靠右同列）；空段不渲染。 */
   pointsLeft?: string;
   pointsRight?: string;
@@ -233,12 +243,15 @@ function MetricCard(props: {
       </div>
       <Show when={props.usedPercent !== undefined}>
         <div style={{ "margin-top": "8px" }}>
-          <MeterBar
-            usedPercent={props.usedPercent!}
-            periodPercent={props.periodPercent}
-            periodColor={props.periodColor}
-          />
+          <MeterBar usedPercent={props.usedPercent!} />
         </div>
+      </Show>
+      <Show when={props.period}>
+        {(period) => (
+          <div style={{ "margin-top": "8px" }}>
+            <PeriodBar remaining={period().remaining} period={period().percent} periodColor={period().color} />
+          </div>
+        )}
       </Show>
       <Show when={props.pointsLeft || props.pointsRight}>
         <div
@@ -310,6 +323,11 @@ function UsageCards(props: { store: QuotaStore }): JSX.Element {
         const monthTotal = tokenTotal(usage.monthTokens);
         const weekday = usage.weekUsedPercent;
         const fiveHour = usage.fiveHourUsedPercent;
+        // 周期无样本（缺字段 / null / NaN）时只画白 + 空轨，数值写「数据采集中」。
+        const weekdayMissing = weekday === undefined || !Number.isFinite(weekday);
+        const fiveHourMissing = fiveHour === undefined || !Number.isFinite(fiveHour);
+        // 周期条的白段与月额度条同源（同一个剩余百分比数值、同一 currentColor、同一长度）。
+        const monthRemaining = remainingShare(w.usedPercent);
 
         // 点数来自 server（credits / 两档消耗）；字段缺失或为 null 就只少渲染该段，不显示 null/NaN、也不猜数。
         const credits = d().credits;
@@ -339,7 +357,7 @@ function UsageCards(props: { store: QuotaStore }): JSX.Element {
           >
             <MetricCard
               label="月额度"
-              value={`剩 ${percent(remainingOf(w.usedPercent))}`}
+              value={percent(remainingOf(w.usedPercent))}
               valueColor={severityColor(w.usedPercent)}
               usedPercent={w.usedPercent}
               pointsLeft={monthMeta || undefined}
@@ -347,24 +365,20 @@ function UsageCards(props: { store: QuotaStore }): JSX.Element {
             />
             <MetricCard
               label="近 7 天"
-              value={weekday === undefined ? "数据采集中" : consumedPercent(weekday)}
-              valueColor={weekday === undefined ? undefined : PALETTE.warning}
-              mutedValue={weekday === undefined}
-              usedPercent={weekday === undefined ? undefined : w.usedPercent}
-              periodPercent={weekday}
-              periodColor={PALETTE.warning}
+              value={weekdayMissing ? "数据采集中" : consumedPercent(weekday)}
+              valueColor={weekdayMissing ? undefined : PALETTE.warning}
+              mutedValue={weekdayMissing}
+              period={{ remaining: monthRemaining, percent: weekday, color: PALETTE.warning }}
               pointsLeft={tokenTotal(usage.weekTokens) ? `合计 ${tokenTotal(usage.weekTokens)}` : undefined}
               pointsRight={consumedCredits(weekCredits) || undefined}
               pointsRightColor={PALETTE.warning}
             />
             <MetricCard
               label="近 5 小时"
-              value={fiveHour === undefined ? "数据采集中" : consumedPercent(fiveHour)}
-              valueColor={fiveHour === undefined ? undefined : PALETTE.cyan}
-              mutedValue={fiveHour === undefined}
-              usedPercent={fiveHour === undefined ? undefined : w.usedPercent}
-              periodPercent={fiveHour}
-              periodColor={PALETTE.cyan}
+              value={fiveHourMissing ? "数据采集中" : consumedPercent(fiveHour)}
+              valueColor={fiveHourMissing ? undefined : PALETTE.cyan}
+              mutedValue={fiveHourMissing}
+              period={{ remaining: monthRemaining, percent: fiveHour, color: PALETTE.cyan }}
               pointsLeft={
                 tokenTotal(usage.fiveHourTokens) ? `合计 ${tokenTotal(usage.fiveHourTokens)}` : undefined
               }

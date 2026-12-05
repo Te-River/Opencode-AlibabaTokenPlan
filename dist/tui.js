@@ -1968,7 +1968,7 @@ function generationSample(snapshot, now) {
 function periodUsage(history, nowMs, windowMs) {
   const sinceMs = nowMs - windowMs;
   const inWindow = history.filter((s) => s.at >= sinceMs && s.at <= nowMs);
-  if (inWindow.length === 0) return { usedPercent: 0, since: null, samples: 0 };
+  if (inWindow.length === 0) return { usedPercent: 0, since: null, samples: 0, startUsedPercent: null };
   let first = inWindow[0];
   let last = inWindow[0];
   for (const s of inWindow) {
@@ -1976,7 +1976,7 @@ function periodUsage(history, nowMs, windowMs) {
     if (s.at >= last.at) last = s;
   }
   const delta = Math.round(Math.max(0, last.usedPercent - first.usedPercent) * 1e4) / 1e4;
-  return { usedPercent: delta, since: first.at, samples: inWindow.length };
+  return { usedPercent: delta, since: first.at, samples: inWindow.length, startUsedPercent: first.usedPercent };
 }
 
 // src/tui/state.ts
