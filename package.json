@@ -1,6 +1,6 @@
 {
   "name": "@te-river/opencode-alibabatokenplan",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "OpenCode v2 plugin: Aliyun Bailian Token Plan quota, usage and discount windows for TUI and Desktop.",
   "type": "module",
   "exports": {

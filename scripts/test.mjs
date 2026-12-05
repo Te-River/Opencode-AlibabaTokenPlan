@@ -764,6 +764,8 @@ test("server 一帧：月额度 / 周期 / 点数同代；5s 内命中缓存整�
     };
     server.invalidateQuotaPanel();
     const first = await server.getQuotaPanel(true, deps);
+    assert.equal(first.fetchedAt, new Date(T0).toISOString()); // 时间戳跟着快照，不是构建时刻
+    assert.equal(first.fromCache, false);
     assert.equal(first.usage.monthConsumedPercent, 8.2);
     assert.equal(first.usage.weekStartUsedPercent, 8.2); // 只有一条样本：起点即当前值
     assert.equal(first.usage.fiveHourStartUsedPercent, 8.2);
@@ -816,6 +818,40 @@ test("server 一帧：月额度 / 周期 / 点数同代；5s 内命中缓存整�
     assert.equal(unknown.fiveHourConsumedCredits, null);
     assert.equal(unknown.periodSource, null); // 总点数未知 → 没有可信的周期点数，也不谎报来源
     assert.ok(unknown.notices.some((n) => n.text.includes("未能确定套餐总点数")));
+  }));
+
+test("server 缓存回放：fetchedAt 用缓存那条的抓取时刻、fromCache=true、notices 带 cache", () =>
+  withIsolatedState({ ATP_STATE_ROOT: "server-cache-replay", ATP_STATE_DIR: "server-cache-replay-dir" }, async () => {
+    const staleAt = "2026-11-15T09:00:00.000Z";
+    const wrote = await writeQuotaCache({
+      ok: true,
+      source: "browser-session",
+      fetchedAt: staleAt,
+      plan: { status: "Normal", specCode: "essential", remainingDays: 11, endTime: "2026-12-31 00:00:00", endAtMs: 1 },
+      window: { window: "month", usedPercent: 8.8, remainingPercent: 91.2, usedCredits: 3963.775152, totalCredits: 45000, resetTime: null, resetAtMs: Date.parse(staleAt) + 86_400_000 },
+      addon: null,
+      qwenwork: null,
+      error: null,
+    });
+    assert.equal(wrote, true);
+    server.invalidateQuotaPanel();
+    const clock = Date.parse("2026-11-16T12:00:00.000Z");
+    const panel = await server.getQuotaPanel(true, {
+      quota: async () => {
+        throw new Error("network down");
+      },
+      document: async () => officialDocument,
+      credential: async () => "authorized",
+      series: async () => null,
+      now: () => new Date(clock),
+    });
+    assert.equal(panel.fromCache, true);
+    assert.equal(panel.fetchedAt, staleAt); // 旧数据绝不标成「刚刚」
+    assert.equal(panel.usage.monthConsumedPercent, 8.8);
+    assert.equal(panel.monthCreditsExact, true);
+    assert.ok(panel.notices.some((n) => n.kind === "cache"));
+    // 缓存回放不是新采样：本轮时刻不得进本地历史（周期差值不能被陈旧值污染）
+    assert.equal(readUsageHistory().some((s) => s.at === clock), false);
   }));
 
 // ═════════════════ 本地采样（额度条）+ 服务端 token 合计（文字） ═════════════════

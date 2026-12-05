@@ -53,8 +53,10 @@ export interface QuotaCredits {
 export interface QuotaPanelData {
   /** 构建期注入的插件版本（__ATP_VERSION__）。 */
   version: string;
-  /** 本帧构建时刻（ISO）。 */
+  /** 额度快照的真实抓取时刻（ISO）：跟着数据走，缓存回放时即缓存那条的抓取时刻，不是构建时刻。 */
   fetchedAt: string;
+  /** true = 本轮实时取数失败，已回退到 quota-cache 里的上一份快照。 */
+  fromCache: boolean;
   auth: {
     state: CredentialState;
     source: QuotaSource | null;

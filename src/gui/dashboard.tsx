@@ -6,7 +6,7 @@ import { For, Show, createSignal } from "solid-js";
 import type { JSX } from "solid-js";
 import type { Context } from "@opencode/plugin/gui";
 import type { AdapterId } from "../core/quota/types";
-import type { LoginPhase, QuotaPanelOffer } from "../shared/rpc";
+import type { LoginPhase, QuotaPanelData, QuotaPanelOffer } from "../shared/rpc";
 import type { QuotaStore } from "./store";
 import {
   PALETTE,
@@ -639,6 +639,11 @@ export function AuthorizationPanel(props: { store: QuotaStore; heading?: boolean
   );
 }
 
+/** `fromCache` 尚未进入共享 DTO（A 落地中）：缺失按 false。 */
+function isCached(data: QuotaPanelData | null): boolean {
+  return (data as { fromCache?: boolean } | null)?.fromCache === true;
+}
+
 function Header(props: { store: QuotaStore; mode: "panel" | "settings" }): JSX.Element {
   const data = () => props.store.data();
   const source = () => data()?.auth.source ?? data()?.quota.source ?? "—";
@@ -661,6 +666,7 @@ function Header(props: { store: QuotaStore; mode: "panel" | "settings" }): JSX.E
           }}
         >
           v{data()?.version ?? "—"} · 数据源 {source()} · {data() ? clockText(data()!.fetchedAt) : "—"}
+          {isCached(data()) ? " · 缓存" : ""}
         </div>
       </div>
       <button
@@ -682,6 +688,9 @@ export interface DashboardProps {
 }
 
 export function Dashboard(props: DashboardProps): JSX.Element {
+  // 服务端提示（含 cache）：最多两条，空文本忽略。
+  const notices = () => (props.store.data()?.notices ?? []).filter((notice) => notice.text).slice(0, 2);
+
   return (
     <div
       style={{
@@ -700,6 +709,21 @@ export function Dashboard(props: DashboardProps): JSX.Element {
       }}
     >
       <Header store={props.store} mode={props.mode} />
+
+      <Show when={notices().length > 0}>
+        <div
+          style={{
+            display: "flex",
+            "flex-direction": "column",
+            gap: "2px",
+            "font-size": "12px",
+            color: PALETTE.muted,
+            "min-width": 0,
+          }}
+        >
+          <For each={notices()}>{(notice) => <span style={ELLIPSIS}>{notice.text}</span>}</For>
+        </div>
+      </Show>
 
       <Show when={props.store.error()}>
         {(message) => (

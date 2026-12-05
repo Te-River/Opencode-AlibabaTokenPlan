@@ -222,10 +222,10 @@ export function createQuotaStore(ctx: Context): QuotaStore {
     }
   }
 
-  // 首帧立即取数，之后每 60s 刷新（面板/设置页共享同一份 store）。
+  // 首帧立即取数（可吃 server 5s 缓存去重），之后每 60s 强制刷新，避免拿到旧一代。
   void refresh();
   statusTimer = setInterval(() => {
-    void refresh();
+    void refresh(true);
   }, STATUS_INTERVAL_MS);
 
   return {

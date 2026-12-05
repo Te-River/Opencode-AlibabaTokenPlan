@@ -172,7 +172,9 @@ function toPanelData(merged: TokenPlanStatus, auth: QuotaPanelData["auth"], from
 
   return {
     version: __ATP_VERSION__,
-    fetchedAt: merged.updatedAt,
+    // 时间戳跟着数据走：实时取数 = 本轮 snapshot.fetchedAt；缓存回放 = 缓存里那条的抓取时刻（绝非标成「刚刚」）
+    fetchedAt: merged.quota.fetchedAt || merged.updatedAt,
+    fromCache,
     auth,
     quota: merged.quota,
     usage,
@@ -201,11 +203,13 @@ function failedSnapshot(now: Date): QuotaSnapshot {
 }
 
 function fallbackPanel(): QuotaPanelData {
+  const quota = failedSnapshot(new Date());
   return {
     version: __ATP_VERSION__,
-    fetchedAt: new Date().toISOString(),
+    fetchedAt: quota.fetchedAt,
+    fromCache: false,
     auth: { state: "none", source: null, storage: "none" },
-    quota: failedSnapshot(new Date()),
+    quota,
     usage: { resetTime: null, resetAtMs: null },
     offers: [],
     credits: { total: null, used: null, remaining: null, exact: false, usedCredits: null, totalCredits: null },
