@@ -220,10 +220,8 @@ function MetricCard(props: {
   usedPercent?: number;
   /** 周期条（近 7 天 / 近 5 小时）：白段与月额度条同源 `remaining`，彩段只画本期新增 `percent`。 */
   period?: { remaining: number; percent: number | null | undefined; color: string };
-  /** 进度条下方一行：左（重置 / 合计 Token）、右（点数，靠右同列）；空段不渲染。 */
-  pointsLeft?: string;
-  pointsRight?: string;
-  pointsRightColor?: string;
+  /** 进度条下方信息行：月额度两行（重置+点数 / 合计 Token），周期一行；空段不渲染。 */
+  infoRows?: Array<{ left?: string; right?: string; rightColor?: string }>;
 }): JSX.Element {
   return (
     <div style={CARD}>
@@ -253,35 +251,37 @@ function MetricCard(props: {
           </div>
         )}
       </Show>
-      <Show when={props.pointsLeft || props.pointsRight}>
-        <div
-          style={{
-            display: "flex",
-            "align-items": "baseline",
-            "justify-content": "space-between",
-            gap: "8px",
-            "margin-top": "6px",
-            "min-width": 0,
-          }}
-        >
-          <Show when={props.pointsLeft}>
-            <span style={{ ...ELLIPSIS, "font-size": "12px" }}>{props.pointsLeft}</span>
-          </Show>
-          <Show when={props.pointsRight}>
-            <span
-              style={{
-                ...MONO,
-                "font-size": "12px",
-                "text-align": "right",
-                "white-space": "nowrap",
-                color: props.pointsRightColor ?? PALETTE.muted,
-              }}
-            >
-              {props.pointsRight}
-            </span>
-          </Show>
-        </div>
-      </Show>
+      <For each={(props.infoRows ?? []).filter((row) => row.left || row.right)}>
+        {(row) => (
+          <div
+            style={{
+              display: "flex",
+              "align-items": "baseline",
+              "justify-content": "space-between",
+              gap: "8px",
+              "margin-top": "6px",
+              "min-width": 0,
+            }}
+          >
+            <Show when={row.left}>
+              <span style={{ ...ELLIPSIS, "font-size": "12px" }}>{row.left}</span>
+            </Show>
+            <Show when={row.right}>
+              <span
+                style={{
+                  ...MONO,
+                  "font-size": "12px",
+                  "text-align": "right",
+                  "white-space": "nowrap",
+                  color: row.rightColor ?? PALETTE.muted,
+                }}
+              >
+                {row.right}
+              </span>
+            </Show>
+          </div>
+        )}
+      </For>
     </div>
   );
 }
@@ -334,17 +334,12 @@ function UsageCards(props: { store: QuotaStore }): JSX.Element {
         const weekCredits = d().weekConsumedCredits;
         const fiveHourCredits = d().fiveHourConsumedCredits;
 
-        // 月额度副行左侧：`重置 2026-12-30 00:00 · 合计 719.63M Token`，缺一段就只留另一段。
-        const monthMeta = [
-          w.resetTime
-            ? `重置 ${w.resetTime.slice(0, 16)}`
-            : w.resetAtMs !== null
-              ? `重置 ${shortDuration(Math.max(0, w.resetAtMs - now))} 后`
-              : "",
-          monthTotal ? `合计 ${monthTotal}` : "",
-        ]
-          .filter(Boolean)
-          .join(" · ");
+        // 月额度第 1 副行左侧：`重置 2026-12-30 00:00`；缺 resetTime 退回倒计时，再缺就省略该段。
+        const monthReset = w.resetTime
+          ? `重置 ${w.resetTime.slice(0, 16)}`
+          : w.resetAtMs !== null
+            ? `重置 ${shortDuration(Math.max(0, w.resetAtMs - now))} 后`
+            : "";
 
         return (
           <div
@@ -360,8 +355,13 @@ function UsageCards(props: { store: QuotaStore }): JSX.Element {
               value={percent(remainingOf(w.usedPercent))}
               valueColor={severityColor(w.usedPercent)}
               usedPercent={w.usedPercent}
-              pointsLeft={monthMeta || undefined}
-              pointsRight={creditsPair(credits?.remaining, credits?.total) || undefined}
+              infoRows={[
+                {
+                  left: monthReset || undefined,
+                  right: creditsPair(credits?.remaining, credits?.total) || undefined,
+                },
+                { left: monthTotal ? `合计 ${monthTotal}` : undefined },
+              ]}
             />
             <MetricCard
               label="近 7 天"
@@ -369,9 +369,13 @@ function UsageCards(props: { store: QuotaStore }): JSX.Element {
               valueColor={weekdayMissing ? undefined : PALETTE.warning}
               mutedValue={weekdayMissing}
               period={{ remaining: monthRemaining, percent: weekday, color: PALETTE.warning }}
-              pointsLeft={tokenTotal(usage.weekTokens) ? `合计 ${tokenTotal(usage.weekTokens)}` : undefined}
-              pointsRight={consumedCredits(weekCredits) || undefined}
-              pointsRightColor={PALETTE.warning}
+              infoRows={[
+                {
+                  left: tokenTotal(usage.weekTokens) ? `合计 ${tokenTotal(usage.weekTokens)}` : undefined,
+                  right: consumedCredits(weekCredits) || undefined,
+                  rightColor: PALETTE.warning,
+                },
+              ]}
             />
             <MetricCard
               label="近 5 小时"
@@ -379,11 +383,15 @@ function UsageCards(props: { store: QuotaStore }): JSX.Element {
               valueColor={fiveHourMissing ? undefined : PALETTE.cyan}
               mutedValue={fiveHourMissing}
               period={{ remaining: monthRemaining, percent: fiveHour, color: PALETTE.cyan }}
-              pointsLeft={
-                tokenTotal(usage.fiveHourTokens) ? `合计 ${tokenTotal(usage.fiveHourTokens)}` : undefined
-              }
-              pointsRight={consumedCredits(fiveHourCredits) || undefined}
-              pointsRightColor={PALETTE.cyan}
+              infoRows={[
+                {
+                  left: tokenTotal(usage.fiveHourTokens)
+                    ? `合计 ${tokenTotal(usage.fiveHourTokens)}`
+                    : undefined,
+                  right: consumedCredits(fiveHourCredits) || undefined,
+                  rightColor: PALETTE.cyan,
+                },
+              ]}
             />
           </div>
         );
