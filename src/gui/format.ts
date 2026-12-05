@@ -95,6 +95,24 @@ export function segmentedBar(
   return "█".repeat(unused) + "▒".repeat(span) + "░".repeat(width - unused - span);
 }
 
+/** 点数千分位（整数、无单位）。 */
+function grouped(value: number): string {
+  return Math.round(value).toLocaleString("zh-CN");
+}
+
+/** 消耗点数：负号 + 千分位、无「点」字（`-4,292`；0 也照实写 `-0`）；非法值 → ""，调用方据此不渲染该段。 */
+export function consumedCredits(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "";
+  return `-${grouped(Math.abs(value))}`;
+}
+
+/** 点数用量 `剩余/总额`（千分位、无「点」字，如 `40,708/45,000`）；任一缺失 → ""，该段整段省略。 */
+export function creditsPair(remaining: number | null | undefined, total: number | null | undefined): string {
+  if (remaining === null || remaining === undefined || !Number.isFinite(remaining)) return "";
+  if (total === null || total === undefined || !Number.isFinite(total)) return "";
+  return `${grouped(remaining)}/${grouped(total)}`;
+}
+
 /** token 数量文字：<1e3 → 整数，其余 K/M/B 两位小数，单位全称 `Token`；非法值 → ""。 */
 export function tokenTotal(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) return "";

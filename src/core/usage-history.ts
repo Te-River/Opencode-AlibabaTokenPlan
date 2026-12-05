@@ -5,6 +5,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { stateRoot } from "./quota/browsers";
+import type { QuotaSnapshot } from "./quota/types";
 
 export interface UsageSample {
   at: number; // 采样时刻（epoch ms）
@@ -70,6 +71,25 @@ export function recordUsageSample(sample: UsageSample): void {
   } catch {
     // 历史只是加成不是依赖：写不了就静默
   }
+}
+
+/**
+ * 代次对齐：把「本轮快照值」钉成窗口内最新点，并丢掉比它更新的样本。
+ * 别的进程（TUI / Desktop 各跑一轮采样）可能刚写入更新的采样，混进来就会出现「样本新、快照旧」。
+ */
+export function alignToGeneration(history: UsageSample[], sample: UsageSample): UsageSample[] {
+  return history.filter((s) => s.at !== sample.at && s.at <= sample.at).concat(sample);
+}
+
+/**
+ * 本轮代次的采样点：时间戳取快照自身的 fetchedAt（缓存回放时即原代次时刻），
+ * 数值就是即将返回给前端的同一个 usedPercent —— 样本与快照不可能不同代。
+ */
+export function generationSample(snapshot: Pick<QuotaSnapshot, "ok" | "fetchedAt" | "window">, now: Date): UsageSample | null {
+  const window = snapshot.ok ? snapshot.window : null;
+  if (!window || !Number.isFinite(window.usedPercent)) return null;
+  const at = Date.parse(snapshot.fetchedAt);
+  return { at: Number.isFinite(at) ? at : now.getTime(), usedPercent: window.usedPercent, remainingPercent: window.remainingPercent };
 }
 
 /**

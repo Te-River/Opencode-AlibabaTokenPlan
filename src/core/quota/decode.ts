@@ -95,18 +95,35 @@ const USAGE_KEYS: { key: string; window: QuotaWindowKey }[] = [
   { key: "per5HourPercentage", window: "5h" },
 ];
 
+/** 与 Percentage 同前缀的点数绝对值（per1Month / per1Week / per5Hour 各自的 UsedCredits、TotalCredits）；非法或非正数按缺失处理。 */
+function creditsPair(u: any, key: string): { usedCredits: number | null; totalCredits: number | null } {
+  const sibling = (suffix: string): number | null => {
+    const value = u[key.replace("Percentage", suffix)];
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+  };
+  const total = sibling("TotalCredits");
+  return { usedCredits: sibling("UsedCredits"), totalCredits: total && total > 0 ? total : null };
+}
+
 /** py:193-209：week > month > 5h，取第一个「存在且为数字」的窗口；全无 → null。 */
 export function pickUsageWindow(usageRaw: unknown): QuotaWindow | null {
   const u = normalizeUsage(usageRaw) as any;
   if (!u || typeof u !== "object") return null;
   for (const { key, window } of USAGE_KEYS) {
-    const used = ratioToPercent(u[key]);
+    const { usedCredits, totalCredits } = creditsPair(u, key);
+    // 官方界面的百分比就是 used/total 现算的：两个点数都在时按它算，否则才退回 Percentage 字段。
+    const exact = usedCredits !== null && totalCredits !== null;
+    const used = exact
+      ? Math.min(100, Math.max(0, (usedCredits / totalCredits) * 100))
+      : ratioToPercent(u[key]);
     if (used == null) continue;
     const resetRaw = u[key.replace("Percentage", "ResetTime")];
     return {
       window,
       usedPercent: used,
-      remainingPercent: round2(Math.max(0, 100 - used)),
+      remainingPercent: exact ? Math.min(100, Math.max(0, 100 - used)) : round2(Math.max(0, 100 - used)),
+      usedCredits,
+      totalCredits,
       resetTime: resetRaw == null || resetRaw === "" ? null : formatTs(resetRaw),
       resetAtMs: toEpochMs(resetRaw),
     };

@@ -8,9 +8,21 @@ const TIME_ZONE = "Asia/Shanghai";
 
 export interface PersonalPlanOffers {
   offers: OfferRule[];
+  /** 「支持的模型」表里模型 ID 的首次出现顺序（官方分组序）；解析不到表头 = 空数组。 */
+  modelOrder: string[];
+  /** 「套餐档位与定价」表：档位名（小写）→ 每月限额点数；解析不到 = 空对象。 */
+  planCreditLimits: Record<string, number>;
   fetchedAt: string;
   sourceUrl: string;
 }
+
+/** 模型表表头：全角/半角括号与多余空格都容忍（页面排版会变）。 */
+const MODEL_TABLE_HEADER = /模型\s*ID\s*[（(]\s*Model\s*ID\s*[）)]/;
+/** 模型 ID 形状：auto 或「品牌名 + 分隔符/数字」，排除 qwenwork 这类同前缀噪声词。 */
+const MODEL_ID = /^(?:auto|(?:qwen|wan|deepseek|glm|happyhorse|decision-model)[-.\d][a-z0-9._-]*)$/i;
+/** 定价表章节起点。 */
+const PRICING_SECTION = /套餐档位与定价|套餐档位/;
+const PLAN_TIERS = ["lite", "essential", "standard", "pro"] as const;
 
 interface FetchPersonalPlanOffersOptions {
   signal?: AbortSignal;
@@ -154,6 +166,61 @@ function parseOffers(section: string, fetchedAt: string): OfferRule[] {
   return offers;
 }
 
+/**
+ * 「支持的模型」表的模型 ID 出现顺序。
+ * 起点必须是表头：夜间折扣段落排在表之前，那里的名字不是表序（页面今天已新增 glm-5.4，只能动态解析）。
+ */
+function parseModelOrder(section: string): string[] {
+  const header = section.search(MODEL_TABLE_HEADER);
+  if (header < 0) return [];
+  const order: string[] = [];
+  const seen = new Set<string>();
+  for (const token of section.slice(header).matchAll(/[a-z0-9][a-z0-9._-]*/gi)) {
+    const id = token[0].toLowerCase();
+    if (!MODEL_ID.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    order.push(id);
+  }
+  return order;
+}
+
+/** 定价表：档位名 → 每月限额点数。只在「该档位到下一档位之间」找带 Credits/点 单位的数字，避免串到隔壁行。 */
+function parsePlanCreditLimits(text: string): Record<string, number> {
+  const start = text.search(PRICING_SECTION);
+  if (start < 0) return {};
+  const lower = text.slice(start).toLowerCase();
+  const marks = PLAN_TIERS.flatMap((tier) => {
+    const match = new RegExp(`(?:^|[^a-z0-9])${tier}(?:[^a-z0-9]|$)`).exec(lower);
+    return match ? [{ tier, at: match.index }] : [];
+  }).sort((a, b) => a.at - b.at);
+  const limits: Record<string, number> = {};
+  for (let i = 0; i < marks.length; i += 1) {
+    const from = marks[i].at;
+    const chunk = lower.slice(from, marks[i + 1]?.at ?? from + 240);
+    const value = /([\d][\d,]{2,})\s*(?:credits|点)/.exec(chunk);
+    if (!value) continue;
+    const credits = Number(value[1].replace(/,/g, ""));
+    if (Number.isFinite(credits) && credits >= 1000 && credits <= 10_000_000) limits[marks[i].tier] = credits;
+  }
+  return limits;
+}
+
+/**
+ * specCode → 每月限额点数：精确命中或按切词命中档位名；匹配不到返回 null（绝不猜）。
+ * 只解析出 1 个档位时视为版式没对上（官方现页把档位排成列），整体不采信 —— 错数比没数更坏。
+ */
+export function planTotalCredits(limits: Record<string, number>, specCode?: string | null): number | null {
+  const keys = Object.keys(limits);
+  if (keys.length < 2) return null;
+  const key = (specCode ?? "").toLowerCase().trim();
+  if (!key) return null;
+  for (const candidate of [key, ...key.split(/[^a-z0-9]+/)]) {
+    const value = limits[candidate];
+    if (Number.isFinite(value) && value > 0) return Math.round(value);
+  }
+  return null;
+}
+
 export async function fetchPersonalPlanOffers(opts: FetchPersonalPlanOffersOptions = {}): Promise<PersonalPlanOffers> {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const response = await fetchImpl(PERSONAL_PLAN_OFFERS_URL, {
@@ -168,5 +235,11 @@ export async function fetchPersonalPlanOffers(opts: FetchPersonalPlanOffersOptio
   const sectionEnd = rest.slice("支持的模型".length).search(/支持的模型内置工具|订阅管理/);
   const section = sectionEnd >= 0 ? rest.slice(0, sectionEnd + "支持的模型".length) : rest;
   const fetchedAt = (opts.now ?? new Date()).toISOString();
-  return { offers: parseOffers(section, fetchedAt), fetchedAt, sourceUrl: PERSONAL_PLAN_OFFERS_URL };
+  return {
+    offers: parseOffers(section, fetchedAt),
+    modelOrder: parseModelOrder(section),
+    planCreditLimits: parsePlanCreditLimits(text),
+    fetchedAt,
+    sourceUrl: PERSONAL_PLAN_OFFERS_URL,
+  };
 }

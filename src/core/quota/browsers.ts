@@ -415,6 +415,13 @@ async function versionEndpoint(port: number, timeoutMs = 1000): Promise<any | nu
   }
 }
 
+/** 授权浏览器的真实 UA：请求头必须与 Cookie 的来源同形，否则「浏览器 Cookie + 脚本指纹」容易掉登录。 */
+export async function chromiumUserAgent(port: number): Promise<string | null> {
+  const v = await versionEndpoint(port);
+  const ua = typeof v?.userAgent === "string" ? v.userAgent.trim() : "";
+  return ua || null;
+}
+
 /** Δ4：/json/version 的调试端口必须等于我们的端口，否则是他人实例 → 放弃。 */
 async function cdpReady(port: number): Promise<boolean> {
   const v = await versionEndpoint(port);

@@ -10,7 +10,7 @@ import { fetchPersonalPlanOffers, type PersonalPlanOffers } from "../core/discou
 import { readQuotaCache, writeQuotaCache } from "../core/quota-cache";
 import { fetchUsageSeries } from "../core/usage-series";
 import type { UsageSeries } from "../core/usage-series";
-import { periodUsage, readUsageHistory, recordUsageSample } from "../core/usage-history";
+import { periodUsage, alignToGeneration, generationSample, readUsageHistory, recordUsageSample } from "../core/usage-history";
 
 export const REFRESH_INTERVAL_MS = 60_000;
 
@@ -41,13 +41,18 @@ function fallbackSnapshot(): QuotaSnapshot {
   };
 }
 
-/** 月度窗口存在时才有周期行：读本地历史并差分出近 7 天 / 近 5h 用量（额度条用）。 */
-function usagePeriods(quota: QuotaSnapshot, nowMs: number): TokenPlanStatus["usagePeriods"] {
+/** 月度窗口存在时才有周期行。 */
+function usagePeriods(quota: QuotaSnapshot, nowMs: number, persist: boolean): TokenPlanStatus["usagePeriods"] {
   if (!quota.ok || !quota.window) return undefined;
+  // 代次对齐：周期差值的最新点必须就是面板上那个月额度值（别的进程刚写入的更新采样不能混进这一帧）。
+  const generation = generationSample(quota, new Date(nowMs));
+  if (generation && persist) recordUsageSample(generation);
   const history = readUsageHistory();
+  const aligned = generation ? alignToGeneration(history, generation) : history;
+  const stamp = generation?.at ?? nowMs;
   return {
-    week: periodUsage(history, nowMs, WEEK_MS),
-    fiveHour: periodUsage(history, nowMs, FIVE_HOUR_MS),
+    week: periodUsage(aligned, stamp, WEEK_MS),
+    fiveHour: periodUsage(aligned, stamp, FIVE_HOUR_MS),
   };
 }
 
@@ -81,20 +86,13 @@ export function createTokenPlanView(): TokenPlanView {
       }
       const effectiveQuota = snapshot.ok || !previous ? snapshot : previous.quota;
       const now = new Date();
-      // 缓存回放不是新采样：只有本轮真实取到的月度数值才落历史。
-      if (snapshot.ok && snapshot.source !== "cache" && snapshot.window && Number.isFinite(snapshot.window.usedPercent)) {
-        recordUsageSample({
-          at: now.getTime(),
-          usedPercent: snapshot.window.usedPercent,
-          remainingPercent: snapshot.window.remainingPercent,
-        });
-      }
       const series = opts.series !== undefined ? opts.series : previous?.usageSeries;
       setStatus(buildMergedStatus(
         effectiveQuota,
         now,
         lastDocument ?? undefined,
-        usagePeriods(effectiveQuota, now.getTime()),
+        // 缓存回放或沿用旧额度都不写新样本：只有本轮真实取到、且确实被渲染的那份数值才落历史。
+        usagePeriods(effectiveQuota, now.getTime(), snapshot.ok && effectiveQuota === snapshot && snapshot.source !== "cache"),
         series,
       ));
     } catch {

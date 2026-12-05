@@ -35,6 +35,9 @@ function projectQuota(s: QuotaSnapshot): QuotaSnapshot {
           window: s.window.window,
           usedPercent: s.window.usedPercent,
           remainingPercent: s.window.remainingPercent,
+          // 旧缓存没有这两个字段 → null：点数退回文档档位估算，不拿 0 冒充。
+          usedCredits: s.window.usedCredits ?? null,
+          totalCredits: s.window.totalCredits ?? null,
           resetTime: s.window.resetTime ?? null,
           resetAtMs: s.window.resetAtMs ?? null,
         }
@@ -47,7 +50,9 @@ function projectQuota(s: QuotaSnapshot): QuotaSnapshot {
 
 export async function writeQuotaCache(snap: QuotaSnapshot): Promise<boolean> {
   try {
-    const dir = stateDir();
+    // 路径只解析一次：mkdir 与 rename 必须落在同一目录（二次解析 env 会漂移）
+    const file = quotaCachePath();
+    const dir = path.dirname(file);
     await fs.promises.mkdir(dir, { recursive: true });
     const payload = JSON.stringify({
       schemaVersion: QUOTA_CACHE_SCHEMA,
@@ -56,9 +61,9 @@ export async function writeQuotaCache(snap: QuotaSnapshot): Promise<boolean> {
       quota: projectQuota(snap),
     });
     if (Buffer.byteLength(payload, "utf8") > QUOTA_CACHE_CAP) return false;
-    const tmp = path.join(dir, "quota-cache.json.tmp");
-    await fs.promises.writeFile(tmp, payload);
-    await fs.promises.rename(tmp, quotaCachePath()); // 同卷 rename = 原子替换
+    const tmpFile = `${file}.tmp`;
+    await fs.promises.writeFile(tmpFile, payload);
+    await fs.promises.rename(tmpFile, file); // 同卷 rename = 原子替换
     return true;
   } catch {
     return false; // 缓存是加成不是依赖：写不了就静默，下轮再试

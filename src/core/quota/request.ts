@@ -1,7 +1,8 @@
 // 网关请求构造 —— 纯函数，不含任何凭证（凭证头由 credentials.ts 拼装）。
 // 契约来源：02 §B5/B6（py:47,104-153）与 r3 Δ3；Cookie 通道打 /data/api.json，Bearer 通道打 /cli/api.json。
+// 风控要点：这是「浏览器 Cookie + 非浏览器指纹」最容易掉登录的地方，头必须与真实浏览器同形。
 
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 
 export const PAGE_URL = "https://bailian.console.aliyun.com/cn-beijing/subscription/token-plan/personal";
 const GATEWAY_ORIGIN = "https://bailian.console.aliyun.com";
@@ -26,10 +27,58 @@ export const COMMODITY = {
   addon: "sfm_tokenplansoloaddon_public_cn",
 } as const;
 
-/** cornerstoneParam 整块必填（py:62-77）；每次调用新生成 feTraceId / X-Anonymous-Id。 */
-export function buildCornerstone(): Record<string, unknown> {
+/** 兜底 UA 的 Chromium 主版本：只在拿不到真实浏览器 UA 时用（firefox / manual-paste）。 */
+const FALLBACK_CHROME_MAJOR = "131";
+
+/** 真实浏览器形态的兜底 UA。绝不再自报 token-plan-quota 这类脚本 UA。 */
+export function fallbackUserAgent(platform: string = process.platform): string {
+  const os =
+    platform === "darwin" ? "Macintosh; Intel Mac OS X 10_15_7"
+      : platform === "win32" ? "Windows NT 10.0; Win64; x64"
+        : "X11; Linux x86_64";
+  return `Mozilla/5.0 (${os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${FALLBACK_CHROME_MAJOR}.0.0.0 Safari/537.36`;
+}
+
+/**
+ * 客户端提示头：必须与所用 UA 自洽（brand/版本/平台都从 UA 里读）。
+ * 非 Chromium UA（Firefox 等）拿不到 Chrome 版本，就不发 sec-ch-ua 系列 —— 真实 Firefox 也不发。
+ */
+export function clientHints(userAgent: string): Record<string, string> {
+  const edge = /Edg\/(\d+)/.exec(userAgent);
+  const chrome = /Chrome\/(\d+)/.exec(userAgent);
+  const mobile = /Mobile|Android|iPhone/.test(userAgent);
+  if (!edge && !chrome) return {};
+  const major = (edge ?? chrome)![1];
+  const brands = edge
+    ? `"Microsoft Edge";v="${major}", "Chromium";v="${major}", "Not/A)Brand";v="8"`
+    : `"Chromium";v="${major}", "Google Chrome";v="${major}", "Not/A)Brand";v="8"`;
+  const platform = /Windows/.test(userAgent) ? '"Windows"' : /Mac OS X/.test(userAgent) ? '"macOS"' : '"Linux"';
   return {
-    feTraceId: randomUUID(),
+    "sec-ch-ua": brands,
+    "sec-ch-ua-platform": platform,
+    "sec-ch-ua-mobile": mobile ? "?1" : "?0",
+  };
+}
+
+/** Cookie jar 里的 cna = 阿里匿名访客标识；官方把它原样放进 X-Anonymous-Id。解析不到 → null（不造假值）。 */
+export function anonymousIdFromCookie(jar: string): string | null {
+  const match = /(?:^|;\s*)cna=([^;\s]+)/.exec(jar);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]) || null;
+  } catch {
+    return match[1] || null;
+  }
+}
+
+/**
+ * cornerstoneParam 整块必填（py:62-77）。
+ * feTraceId 每请求新生成；X-Anonymous-Id 只在调用方给到真实 cna 时才带（造假值会被风控判成异常客户端）。
+ */
+export function buildCornerstone(anonymousId?: string | null, traceId: string = randomUUID()): Record<string, unknown> {
+  const id = typeof anonymousId === "string" ? anonymousId.trim() : "";
+  return {
+    feTraceId: traceId,
     feURL: PAGE_URL,
     protocol: "V2",
     console: "ONE_CONSOLE",
@@ -38,7 +87,7 @@ export function buildCornerstone(): Record<string, unknown> {
     domain: "bailian.console.aliyun.com",
     consoleSite: "BAILIAN_ALIYUN",
     xsp_lang: "zh-CN",
-    "X-Anonymous-Id": randomBytes(18).toString("base64").replace(/[^A-Za-z0-9]/g, "").slice(0, 24).padEnd(24, "0"),
+    ...(id ? { "X-Anonymous-Id": id } : {}),
   };
 }
 
@@ -51,20 +100,31 @@ export function buildGatewayUrl(api: string, channel: "data" | "cli" = "data"): 
  * form body：params=<JSON> + region（py:110-126，urlencode 同 URLSearchParams）。
  * secToken 由调用方从环境读出后传入（本模块不读 env）；缺省时整个 sec_token 字段不带（py:114-116）。
  */
-export function buildRequestBody(api: string, data: Record<string, unknown>, secToken?: string): string {
-  const params = { Api: api, V: "1.0", Data: { ...data, cornerstoneParam: buildCornerstone() } };
+export function buildRequestBody(
+  api: string,
+  data: Record<string, unknown>,
+  secToken?: string,
+  anonymousId?: string | null,
+): string {
+  const params = { Api: api, V: "1.0", Data: { ...data, cornerstoneParam: buildCornerstone(anonymousId) } };
   const form: Record<string, string> = { params: JSON.stringify(params), region: REGION };
   if (secToken) form.sec_token = secToken;
   return new URLSearchParams(form).toString();
 }
 
-/** 两条通道共用的非凭证头（Cookie / Authorization 由 credentials.ts 追加）。 */
-export function baseHeaders(): Record<string, string> {
+/**
+ * 两条通道共用的非凭证头（Cookie / Authorization 由 credentials.ts 追加）。
+ * userAgent = 授权时从 CDP 读到的真实浏览器 UA；拿不到时用浏览器形态兜底串。
+ */
+export function baseHeaders(userAgent?: string | null): Record<string, string> {
+  const ua = typeof userAgent === "string" && userAgent.trim() ? userAgent.trim() : fallbackUserAgent();
   return {
     Origin: GATEWAY_ORIGIN,
     Referer: PAGE_URL,
     "Content-Type": "application/x-www-form-urlencoded",
     Accept: "application/json",
-    "User-Agent": "token-plan-quota/1.0",
+    "User-Agent": ua,
+    DNT: "1",
+    ...clientHints(ua),
   };
 }

@@ -24,6 +24,29 @@ const envBefore = {
   HOME: process.env.HOME,
 };
 
+/**
+ * 用环境变量隔离状态目录的用例必须串行：node:test 会交错执行 async 用例，
+ * 彼此的 ATP_STATE_* 覆写与还原会互相踩到（曾让 quota-cache 用例读到别人的快照）。
+ */
+let stateLock = Promise.resolve();
+function withIsolatedState(overrides, fn) {
+  const keys = Object.keys(overrides);
+  const run = stateLock.then(async () => {
+    const saved = new Map(keys.map((key) => [key, process.env[key]]));
+    for (const key of keys) process.env[key] = path.join(tmp, overrides[key]);
+    try {
+      await fn();
+    } finally {
+      for (const [key, value] of saved) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+  stateLock = run.catch(() => {});
+  return run;
+}
+
 const core = await import("../dist/core.mjs");
 const {
   buildStatus,
@@ -39,6 +62,14 @@ const {
   matchProvider,
   buildMergedStatus,
   fetchPersonalPlanOffers,
+  sortByOfficialOrder,
+  computeCredits,
+  periodCredits,
+  planTotalCredits,
+  alignToGeneration,
+  buildCornerstone,
+  baseHeaders,
+  anonymousIdFromCookie,
   fmtShortDur,
   // 额度侧
   unwrap,
@@ -95,11 +126,17 @@ const catalog = () => ({ source: "snapshot", models: bailianSnapshotModels(), fe
 const OFFICIAL_DOC_HTML = `<!doctype html><html><head>
 <style>限时夜间折扣：每晚 01:00 - 次日 02:00 调用 style-only 享 1 折。</style>
 <script>限时夜间折扣：每晚 01:00 - 次日 02:00 调用 script-only 享 1 折。</script>
-</head><body><section id="tppo-h-models"><h2>支持的模型</h2>
+</head><body><h2>套餐档位与定价</h2><table><tr><th>档位</th><th>每月限额</th><th>定价</th></tr><tr><td>Lite</td><td>20,000 Credits/月</td><td>¥39/月</td></tr><tr><td>Essential</td><td>45,000 Credits/月</td><td>¥99/月</td></tr><tr><td>Standard</td><td>80,000 Credits/月</td><td>¥199/月</td></tr><tr><td>Pro</td><td>200,000 Credits/月</td><td>¥499/月</td></tr></table><p>自 2026-11-09 起各档位额度上调。</p>
+<section id="tppo-h-models"><h2>支持的模型</h2>
 <p>重要 <strong>qwen4-max-preview 预览权益</strong>：当前为预览版；限时活动期间 Credits 消耗低至 2 折（增加 5 倍用量），每晚 22:00 - 次日 08:00 再享 4 折（即原标准的 0.8 折）。</p>
 <p>限时夜间折扣 ：每晚 22:00 - 次日 08:00 调用 qwen3.8-max、qwen3.8-flash 享 4 折，调用 deepseek-v4-pro-0813、deepseek-v4-flash-0731、deepseek-v4.1-flash、deepseek-v4.1-flash-1017 享 5 折。</p>
 <p><strong>decision-model-preview 限时免费</strong>：调用不消耗 Credits。</p>
-<h3>千问</h3><table><tr><th>模型 ID（Model ID）</th></tr><tr><td>qwen3.8-max</td></tr></table>
+<h3>千问</h3><table><tr><th>模型 ID（Model ID）</th><th>模型能力</th></tr><tr><td>auto</td><td>自动路由</td></tr><tr><td>qwen4-max</td><td>文本生成</td></tr><tr><td>qwen4-max-preview</td><td>文本生成</td></tr><tr><td>qwen3.8-max</td><td>文本生成</td></tr><tr><td>qwen3.8-flash</td><td>文本生成</td></tr><tr><td>qwen-image-2.0</td><td>图像生成</td></tr></table>
+<h3>万相</h3><table><tr><th>模型 ID（Model ID）</th><th>模型能力</th></tr><tr><td>wan2.6-t2v</td><td>视频生成</td></tr><tr><td>wan2.6-i2v-flash</td><td>视频生成</td></tr></table>
+<h3>DeepSeek</h3><table><tr><th>模型 ID（Model ID）</th><th>模型能力</th></tr><tr><td>deepseek-v4-pro-0813</td><td>文本生成</td></tr><tr><td>deepseek-v4-flash-0731</td><td>文本生成</td></tr><tr><td>deepseek-v4.1-flash</td><td>文本生成</td></tr><tr><td>deepseek-v4.1-flash-1017</td><td>文本生成</td></tr></table>
+<h3>智谱 AI</h3><table><tr><th>模型 ID（Model ID）</th><th>模型能力</th></tr><tr><td>glm-5.4</td><td>文本生成</td></tr><tr><td>glm-4.6</td><td>文本生成</td></tr></table>
+<h3>HappyHorse</h3><table><tr><th>模型 ID（Model ID）</th><th>模型能力</th></tr><tr><td>happyhorse-1.0</td><td>多模态</td></tr></table>
+<h3>领域模型</h3><table><tr><th>模型 ID（Model ID）</th><th>模型能力</th></tr><tr><td>decision-model-preview</td><td>决策</td></tr></table>
 </section><h2>支持的模型内置工具</h2><p>限时夜间折扣：每晚 01:00 - 次日 02:00 调用 outside-section 享 1 折。</p></body></html>`;
 const OFFICIAL_DOC_NOW = new Date("2026-11-16T04:05:06.000Z");
 const officialFetch = async (url) => {
@@ -371,18 +408,19 @@ test("percent：固定一位小数（四舍五入到 0.1），非法值为破折
   assert.equal(percent(Number.NaN), "—");
 });
 
-test("discountRows：进行中只选最近窗口，qwen 全部在前，其余品牌随后、各按折数升序", () => {
+test("discountRows：进行中只选最近窗口，模型按官方文档表序，表外模型按名称排最后", () => {
   const now = new Date("2026-08-31T23:00:00+08:00");
   const status = buildMergedStatus(noQuota, now, officialDocument);
   const night = withDistantWindow(status, now.getTime());
   const template = night.models[0];
   assert.ok(template);
   night.models = [
-    { ...template, model: "glm-test", effective: "0.5x" },
-    { ...template, model: "qwen3-test-b", effective: "0.2x" },
-    { ...template, model: "Qwen3-test-a", effective: "0.2x" },
-    { ...template, model: "deepseek-test", effective: "0.1x" },
-    { ...template, model: "qwen4-test", effective: "0.1x" },
+    { ...template, model: "glm-5.4", effective: "0.5x" },
+    { ...template, model: "MiniMax-test", effective: "0.3x" },
+    { ...template, model: "deepseek-v4.1-flash", effective: "0.4x" },
+    { ...template, model: "qwen3.8-flash", effective: "0.4x" },
+    { ...template, model: "qwen3.8-max", effective: "0.4x" },
+    { ...template, model: "kimi-k2", effective: "0.2x" },
   ];
   const rows = discountRows(status.discount, now.getTime());
   assert.equal(rows[0].label, night.label.replace(/^Token Plan\s+/, ""));
@@ -390,13 +428,14 @@ test("discountRows：进行中只选最近窗口，qwen 全部在前，其余品
   assert.match(rows[0].value, /^22:00–08:00 · .+ 后(开始|结束)$/);
   assert.match(rows[0].value, /^22:00–08:00 · /);
   assert.ok(rows[0].label.includes("文源"));
-  // 面板不再限三行：qwen 组（折数升序、同折按名）在最前，非 qwen 组随后。
+  // 面板不再限三行：表内模型按官方表序（千问组在最前），表外模型按名称排在最后。
   assert.deepEqual(rows.slice(1).map((row) => row.label.trim()), [
-    "qwen4-test",
-    "Qwen3-test-a",
-    "qwen3-test-b",
-    "deepseek-test",
-    "glm-test",
+    "qwen3.8-max",
+    "qwen3.8-flash",
+    "deepseek-v4.1-flash",
+    "glm-5.4",
+    "kimi-k2",
+    "MiniMax-test",
   ]);
   const rendered = JSON.stringify(rows);
   assert.ok(!rendered.includes("较远窗口"));
@@ -429,7 +468,7 @@ test("discountRows：空模型只留窗口行，空窗口完全不产出占位�
   assert.deepEqual(discountRows(status.discount, now.getTime()), []);
 });
 
-test("discountRows：真实文档 7 个模型全展示，qwen 组全部排在非 qwen 之前", () => {
+test("discountRows：真实文档 7 个模型全展示，顺序跟随官方文档表（千问组在前）", () => {
   const now = new Date("2026-11-16T23:00:00+08:00");
   const status = buildMergedStatus(noQuota, now, officialDocument);
   const rows = discountRows(status.discount, now.getTime());
@@ -441,7 +480,16 @@ test("discountRows：真实文档 7 个模型全展示，qwen 组全部排在非
   const names = models.map((row) => row.label.trim());
   const qwenCount = names.filter((name) => name.toLowerCase().startsWith("qwen")).length;
   assert.equal(qwenCount, 3);
-  assert.deepEqual(names.slice(0, qwenCount), ["qwen4-max-preview", "qwen3.8-flash", "qwen3.8-max"]);
+  // 表序 = 预览模型 → qwen3.8-max → qwen3.8-flash → DeepSeek 组（与夜间段落里的名字顺序无关）
+  assert.deepEqual(names, [
+    "qwen4-max-preview",
+    "qwen3.8-max",
+    "qwen3.8-flash",
+    "deepseek-v4-pro-0813",
+    "deepseek-v4-flash-0731",
+    "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-1017",
+  ]);
   assert.ok(
     names.slice(qwenCount).every((name) => !name.toLowerCase().startsWith("qwen")),
     `qwen 行必须全在前面: ${names.join(",")}`,
@@ -469,9 +517,9 @@ test("sidebarLines：未授权不占行，倒计时独占第 2 行，模型行�
   assert.equal(discountOnly.length, 4); // 倒计时 + 3 模型
   assert.match(discountOnly[0], /^夜间 .+ 后结束$/);
   assert.ok(!/qwen|折/.test(discountOnly[0]));
-  // 真实文档有 3 个 qwen（0.8 / 4 / 4 折），一行一个，同折按名称（flash < max）；行尾不再拼倒计时。
-  assert.deepEqual(discountOnly.slice(1, 3), ["qwen4-max-preview 0.8 折", "qwen3.8-flash 4 折"]);
-  assert.equal(discountOnly[3], "qwen3.8-max 4 折");
+  // 真实文档有 3 个 qwen（0.8 / 4 / 4 折），一行一个，按官方表序（max 在 flash 之前）；行尾不再拼倒计时。
+  assert.deepEqual(discountOnly.slice(1, 3), ["qwen4-max-preview 0.8 折", "qwen3.8-max 4 折"]);
+  assert.equal(discountOnly[3], "qwen3.8-flash 4 折");
   assert.ok(!/文源|Token Plan 夜间折扣|0\.8–5 折/.test(discountOnly.join(" ")));
   assert.ok(!/未授权|待刷新/.test(discountOnly.join(" ")));
   status.discount.windows = [];
@@ -481,7 +529,7 @@ test("sidebarLines：未授权不占行，倒计时独占第 2 行，模型行�
   assert.deepEqual(sidebarLines(empty, now.getTime()), []);
 });
 
-test("sidebarLines：qwen 不足三个时用其他品牌按折数升序补齐，总计三行模型", () => {
+test("sidebarLines：qwen 不足三个时用其他品牌按官方表序补齐，总计三行模型", () => {
   const now = new Date("2026-08-31T23:00:00+08:00");
   const status = buildMergedStatus(
     {
@@ -497,39 +545,38 @@ test("sidebarLines：qwen 不足三个时用其他品牌按折数升序补齐，
   assert.ok(night);
   const template = night.models[0];
   night.models = [
-    { ...template, model: "deepseek-v4-pro", effective: "0.5x" },
+    { ...template, model: "glm-5.4", effective: "0.3x" },
     { ...template, model: "qwen3.8-max", effective: "0.4x" },
-    { ...template, model: "glm-4.6", effective: "0.3x" },
-    { ...template, model: "deepseek-v4-flash", effective: "0.2x" },
+    { ...template, model: "glm-4.6", effective: "0.6x" },
+    { ...template, model: "deepseek-v4.1-flash", effective: "0.5x" },
   ];
   const lines = sidebarLines(status, now.getTime());
   assert.match(lines[0], /^月额度 · .+ 后重置$/);
   assert.match(lines[1], /^[█▒░]{16} 50\.0%$/);
   assert.match(lines[2], /^夜间 .+ 后结束$/);
   assert.equal(lines.length, 6); // 月2 + 倒计时 + 3 模型
-  assert.equal(lines[3], "qwen3.8-max 4 折");
-  assert.equal(lines[4], "deepseek-v4-flash 2 折");
-  assert.equal(lines[5], "glm-4.6 3 折");
+  // qwen 只有一个 → 其余按官方表序补：DeepSeek 组在智谱组之前（与折数无关）
+  assert.deepEqual(lines.slice(3), ["qwen3.8-max 4 折", "deepseek-v4.1-flash 5 折", "glm-5.4 3 折"]);
 });
 
-test("sidebarLines：qwen 超过三个时只取前三个，其他品牌一律让位", () => {
+test("sidebarLines：qwen 超过三个时只取表序前三个，其他品牌一律让位", () => {
   const now = new Date("2026-08-31T23:00:00+08:00");
   const status = buildMergedStatus(noQuota, now, officialDocument);
   const night = status.discount.windows[0];
   assert.ok(night);
   const template = night.models[0];
   night.models = [
-    { ...template, model: "qwen-a", effective: "0.5x" },
-    { ...template, model: "qwen-b", effective: "0.1x" },
-    { ...template, model: "qwen-c", effective: "0.3x" },
-    { ...template, model: "qwen-d", effective: "0.2x" },
-    { ...template, model: "deepseek-x", effective: "0.05x" },
+    { ...template, model: "qwen3.8-flash", effective: "0.5x" },
+    { ...template, model: "qwen4-max", effective: "0.1x" },
+    { ...template, model: "qwen-image-2.0", effective: "0.3x" },
+    { ...template, model: "qwen3.8-max", effective: "0.2x" },
+    { ...template, model: "deepseek-v4.1-flash", effective: "0.05x" },
   ];
   const lines = sidebarLines(status, now.getTime());
   assert.equal(lines.length, 4); // 倒计时 + 3 模型
   assert.match(lines[0], /^夜间 .+ 后结束$/);
-  assert.deepEqual(lines.slice(1).map((line) => line.split(" ")[0]), ["qwen-b", "qwen-d", "qwen-c"]);
-  assert.ok(!lines.join(" ").includes("deepseek-x"));
+  assert.deepEqual(lines.slice(1).map((line) => line.split(" ")[0]), ["qwen4-max", "qwen3.8-max", "qwen3.8-flash"]);
+  assert.ok(!lines.join(" ").includes("deepseek-v4.1-flash"));
 });
 
 test("sidebarLines：有窗口没有模型时保留一行灰色夜间兜底，没有窗口则完全不占行", () => {
@@ -554,6 +601,202 @@ test("sidebarLines：总量为 0 的加购不占行，正数总量才显示", ()
   const positive = { ...base, quota: { ...base.quota, addon: { totalCredits: 2000, remainingCredits: 1800, activeCount: null, usedPercent: 10 } } };
   assert.deepEqual(sidebarLines(positive, now.getTime()), ["加购剩余 1,800 credits"]);
 });
+
+// ═════════════════ 官方表序 / 档位限额 / 点数（服务端精确值）/ 帧代次 ═════════════════
+
+test("官方文档：modelOrder = 「支持的模型」表出现序，夜间段落的名字不插队", () => {
+  assert.deepEqual(officialDocument.modelOrder, [
+    "auto",
+    "qwen4-max",
+    "qwen4-max-preview",
+    "qwen3.8-max",
+    "qwen3.8-flash",
+    "qwen-image-2.0",
+    "wan2.6-t2v",
+    "wan2.6-i2v-flash",
+    "deepseek-v4-pro-0813",
+    "deepseek-v4-flash-0731",
+    "deepseek-v4.1-flash",
+    "deepseek-v4.1-flash-1017",
+    "glm-5.4",
+    "glm-4.6",
+    "happyhorse-1.0",
+    "decision-model-preview",
+  ]);
+  assert.ok(!officialDocument.modelOrder.includes("deepseek")); // 品牌标题不是模型 ID
+  assert.ok(!officialDocument.modelOrder.includes("model")); // 表头文字不是模型 ID
+});
+
+test("官方文档：解析不到表头 → modelOrder 为空数组，夜间折扣照常解析（不报错）", async () => {
+  const noHeader = OFFICIAL_DOC_HTML.replace(/模型 ID（Model ID）/g, "模型");
+  const result = await fetchPersonalPlanOffers({ fetchImpl: async () => new Response(noHeader), now: OFFICIAL_DOC_NOW });
+  assert.deepEqual(result.modelOrder, []);
+  assert.ok(result.offers.length >= 2);
+  // 表序缺失 → 顺序退化为调用方原序（sortByOfficialOrder 是 no-op）
+  assert.deepEqual(sortByOfficialOrder(result.offers, []), result.offers);
+});
+
+test("sortByOfficialOrder：表内按表序、表外按名称垫底、空表序保持原序、同键稳定", () => {
+  const order = ["qwen3.8-max", "qwen3.8-flash", "deepseek-v4.1-flash", "glm-5.4"];
+  const items = [
+    { model: "glm-5.4" },
+    { model: "zeta-test" },
+    { model: "deepseek-v4.1-flash" },
+    { model: "Alpha-test" },
+    { model: "qwen3.8-flash" },
+    { model: "qwen3.8-max" },
+  ];
+  assert.deepEqual(
+    sortByOfficialOrder(items, order).map((item) => item.model),
+    ["qwen3.8-max", "qwen3.8-flash", "deepseek-v4.1-flash", "glm-5.4", "Alpha-test", "zeta-test"],
+  );
+  // 多模型规则（OfferRule 形状）按其命中的最小表序排；models[0] 只是原样输出
+  assert.deepEqual(
+    sortByOfficialOrder([{ models: ["glm-5.4", "qwen3.8-flash"] }, { models: ["deepseek-v4.1-flash"] }], order).map((r) => r.models[0]),
+    ["glm-5.4", "deepseek-v4.1-flash"],
+  );
+  // 空表序：原样返回（不引入按名重排）
+  assert.deepEqual(sortByOfficialOrder(items, []).map((i) => i.model), items.map((i) => i.model));
+  // 同键项保持相对顺序
+  assert.deepEqual(sortByOfficialOrder([{ model: "kimi", tag: "a" }, { model: "kimi", tag: "b" }], order).map((i) => i.tag), ["a", "b"]);
+});
+
+test("官方文档：套餐档位表 → 每月限额点数；档位匹配不到就 null", () => {
+  assert.deepEqual(officialDocument.planCreditLimits, { lite: 20000, essential: 45000, standard: 80000, pro: 200000 });
+  assert.equal(planTotalCredits(officialDocument.planCreditLimits, "essential"), 45000);
+  assert.equal(planTotalCredits(officialDocument.planCreditLimits, "sfm_tokenplan_Standard_cn"), 80000);
+  assert.equal(planTotalCredits(officialDocument.planCreditLimits, "sfm_tokenplansolo_public_cn"), null);
+  assert.equal(planTotalCredits({}, "essential"), null);
+  // 只解析出一行 = 版式没对上（官方现页把档位排成列），整体不采信，不给错数
+  assert.equal(planTotalCredits({ pro: 20000 }, "pro"), null);
+});
+
+test("decode：真实 usage 响应直给点数 → 百分比与官方界面同源、点数为精确值", () => {
+  const w = pickUsageWindow({
+    per1MonthPercentage: 0.08808389226666667,
+    per1MonthUsedCredits: 3963.775152,
+    per1MonthTotalCredits: 45000,
+    per1MonthResetTime: 1795968000000,
+  });
+  assert.equal(w.window, "month");
+  assert.equal(w.usedCredits, 3963.775152);
+  assert.equal(w.totalCredits, 45000);
+  assert.equal(w.usedPercent, (3963.775152 / 45000) * 100); // 原始浮点，不提前舍入
+  assert.ok(Math.abs(w.usedPercent - 8.808389226666667) < 1e-9, String(w.usedPercent));
+  assert.ok(Math.abs(w.remainingPercent - 91.19161077333333) < 1e-9, String(w.remainingPercent));
+  assert.equal(percent(w.remainingPercent), "91.2%");
+  const credits = computeCredits(w, null);
+  assert.deepEqual(credits, { total: 45000, used: 3964, remaining: 41036, exact: true, usedCredits: 3963.775152, totalCredits: 45000 });
+  assert.equal(credits.remaining, credits.total - credits.used);
+  // 服务端字段缺失 → 退回 Percentage + 文档档位估算（8.3% × 45000 = 3735）
+  const legacy = pickUsageWindow({ per1MonthPercentage: 0.083 });
+  assert.equal(legacy.usedCredits, null);
+  assert.equal(legacy.usedPercent, 8.3);
+  assert.deepEqual(computeCredits(legacy, 45000), { total: 45000, used: 3735, remaining: 41265, exact: false, usedCredits: null, totalCredits: null });
+  assert.deepEqual(computeCredits(legacy, null), { total: null, used: null, remaining: null, exact: false, usedCredits: null, totalCredits: null });
+  // 周期点数 = 总点数 × 本地采样差值（本机口径）；样本不足或总点数未知 → null，不退回估算
+  assert.equal(periodCredits(2.6, 45000, 8), 1170);
+  assert.equal(periodCredits(0.4, 45000, 3), 180);
+  assert.equal(periodCredits(1, 45000, 0), null);
+  assert.equal(periodCredits(1, null, 5), null);
+  assert.equal(periodCredits(undefined, 45000, 5), null);
+});
+
+test("alignToGeneration：比本代更新的采样丢弃，本代值钉成最新点", () => {
+  const mine = { at: 1_000, usedPercent: 8.3, remainingPercent: 91.7 };
+  const aligned = alignToGeneration([{ at: 500, usedPercent: 8.2, remainingPercent: 91.8 }, { at: 2_000, usedPercent: 30, remainingPercent: 70 }], mine);
+  assert.deepEqual(aligned.map((s) => s.at), [500, 1000]);
+  assert.equal(aligned.at(-1).usedPercent, 8.3);
+});
+
+const serverBundle = await build({
+  entryPoints: ["src/server/status.ts"],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  target: "node22",
+  define: { __ATP_VERSION__: '"0.0.0-test"' },
+  write: false,
+  logLevel: "silent",
+});
+const server = await import(`data:text/javascript;base64,${Buffer.from(serverBundle.outputFiles[0].text).toString("base64")}`);
+
+test("server 一帧：月额度 / 周期 / 点数同代；5s 内命中缓存整份返回旧代；档位缺失 → 点数 null 并提示", () =>
+  withIsolatedState({ ATP_STATE_ROOT: "server-generation", ATP_STATE_DIR: "server-generation-cache" }, async () => {
+    const T0 = Date.parse("2026-11-16T12:00:00.000Z");
+    let clock = T0;
+    let monthUsed = 8.2;
+    let quotaCalls = 0;
+    const deps = {
+      quota: async () => {
+        quotaCalls += 1;
+        return {
+          ok: true,
+          source: "browser-session",
+          fetchedAt: new Date(clock).toISOString(),
+          plan: { status: "Normal", specCode: "essential", remainingDays: 12, endTime: "2026-12-31 00:00:00", endAtMs: clock + 86_400_000 },
+          window: { window: "month", usedPercent: monthUsed, remainingPercent: 100 - monthUsed, usedCredits: null, totalCredits: null, resetTime: null, resetAtMs: clock + 86_400_000 },
+          addon: null,
+          qwenwork: null,
+          error: null,
+        };
+      },
+      document: async () => officialDocument,
+      credential: async () => "authorized",
+      series: async () => ({ fetchedAt: new Date(clock).toISOString(), tokensMonth: 1_000_000_000, tokens7d: 1, tokens5h: 999_999_999, source: "server" }),
+      now: () => new Date(clock),
+    };
+    server.invalidateQuotaPanel();
+    const first = await server.getQuotaPanel(true, deps);
+    assert.equal(first.usage.monthConsumedPercent, 8.2);
+    assert.equal(first.monthCreditsExact, false); // 服务端没给点数 → 文档档位兜底
+    assert.equal(first.credits.total, 45000);
+    assert.equal(first.credits.used, 3690);
+    assert.equal(first.credits.remaining, 41310);
+    // 剩余与已用同源：相加必须正好补满 100（浮点容差）
+    assert.ok(Math.abs(remainingOf(first.usage.monthConsumedPercent) + first.usage.monthConsumedPercent - 100) < 1e-9);
+    assert.deepEqual(first.offers.map((offer) => offer.model), [
+      "qwen4-max-preview",
+      "qwen3.8-max",
+      "qwen3.8-flash",
+      "deepseek-v4-pro-0813",
+      "deepseek-v4-flash-0731",
+      "deepseek-v4.1-flash",
+      "deepseek-v4.1-flash-1017",
+    ]);
+    assert.deepEqual(first.offers.map((offer) => offer.factor), [0.08, 0.4, 0.4, 0.5, 0.5, 0.5, 0.5]);
+    // 另一进程写入更新的样本（30%）不得混进这一帧
+    recordUsageSample({ at: clock + 2_000, usedPercent: 30, remainingPercent: 70 });
+    monthUsed = 8.3;
+    clock = T0 + 4_000;
+    const cached = await server.getQuotaPanel(false, deps);
+    assert.equal(quotaCalls, 1); // 5s 窗口内不再取数
+    assert.equal(cached, first); // 整份同一代返回，不存在「周期新、月额度旧」
+    clock = T0 + 6_000;
+    const next = await server.getQuotaPanel(false, deps);
+    assert.equal(quotaCalls, 2);
+    assert.equal(next.usage.monthConsumedPercent, 8.3); // 月额度与周期一起换代
+    assert.equal(next.usage.weekUsedPercent, 0.1); // 8.2 → 8.3；植入的 30% 已按代次丢弃
+    assert.equal(next.credits.used, 3735);
+    assert.equal(next.credits.remaining, 41265);
+    // 周期点数只跟本地差值走（0.1% × 45000 = 45）：上面 token 序列极端不等，点数照旧不变
+    assert.equal(next.weekConsumedCredits, 45);
+    assert.equal(next.fiveHourConsumedCredits, 45);
+    assert.equal(next.usage.weekTokens, 1);
+    assert.equal(next.usage.fiveHourTokens, 999_999_999);
+    assert.equal(next.periodSource, "local");
+    monthUsed = 8.4;
+    clock = T0 + 7_000; // 距上一代仅 1s：只有 force 才允许再取数
+    const forced = await server.getQuotaPanel(true, deps);
+    assert.equal(quotaCalls, 3);
+    assert.equal(forced.usage.monthConsumedPercent, 8.4);
+    const unknown = await server.getQuotaPanel(true, { ...deps, document: async () => ({ ...officialDocument, planCreditLimits: {} }) });
+    assert.deepEqual(unknown.credits, { total: null, used: null, remaining: null, exact: false, usedCredits: null, totalCredits: null });
+    assert.equal(unknown.weekConsumedCredits, null);
+    assert.equal(unknown.fiveHourConsumedCredits, null);
+    assert.equal(unknown.periodSource, null); // 总点数未知 → 没有可信的周期点数，也不谎报来源
+    assert.ok(unknown.notices.some((n) => n.text.includes("未能确定套餐总点数")));
+  }));
 
 // ═════════════════ 本地采样（额度条）+ 服务端 token 合计（文字） ═════════════════
 
@@ -811,8 +1054,8 @@ test("sidebarLines：月额度 / 近7天消耗 / 近5h消耗 各自两行（标�
     usageBar(82.6) + " 17.4% 860.92M Token", // 百分比是剩余值（无前缀），与实心未用块一致
     lines[2], // 夜间倒计时（下面单独断言格式）
     "qwen4-max-preview 0.8 折",
-    "qwen3.8-flash 4 折",
     "qwen3.8-max 4 折",
+    "qwen3.8-flash 4 折",
     "",
     "近7天消耗",
     segmentedBar(82.6, 72.6) + " -72.6% 106.04M Token",
@@ -1037,7 +1280,7 @@ test("网关 URL：action/product/api/_v 齐备，Cookie 通道 data、Bearer �
 });
 
 test("网关 body：params 内嵌 Api/V/Data+cornerstoneParam，另带 region=cn-beijing", () => {
-  const form = new URLSearchParams(buildRequestBody(API.subscription, { queryInstanceInfoRequest: { commodityCode: COMMODITY.solo } }));
+  const form = new URLSearchParams(buildRequestBody(API.subscription, { queryInstanceInfoRequest: { commodityCode: COMMODITY.solo } }, undefined, "WVKaIwsFDkgBASQJiiBeMFoE"));
   assert.equal(form.get("region"), "cn-beijing");
   const params = JSON.parse(form.get("params"));
   assert.equal(params.Api, API.subscription);
@@ -1053,12 +1296,36 @@ test("网关 body：params 内嵌 Api/V/Data+cornerstoneParam，另带 region=cn
   assert.equal(cs.domain, "bailian.console.aliyun.com");
   assert.equal(cs.feURL, PAGE_URL);
   assert.match(cs.feTraceId, /^[0-9a-f-]{36}$/i);
-  assert.equal(cs["X-Anonymous-Id"].length, 24);
-  assert.match(cs["X-Anonymous-Id"], /^[A-Za-z0-9]{24}$/);
-  // 每次调用都换埋点 id
-  const again = JSON.parse(new URLSearchParams(buildRequestBody(API.usage, {})).get("params")).Data.cornerstoneParam;
+  assert.equal(cs["X-Anonymous-Id"], "WVKaIwsFDkgBASQJiiBeMFoE"); // 真实 cna 原样透传，不造假值
+  // 每次调用都换埋点 id；同一浏览器的匿名 id 必须稳定
+  const again = JSON.parse(new URLSearchParams(buildRequestBody(API.usage, {}, undefined, "WVKaIwsFDkgBASQJiiBeMFoE")).get("params")).Data.cornerstoneParam;
   assert.notEqual(again.feTraceId, cs.feTraceId);
-  assert.notEqual(again["X-Anonymous-Id"], cs["X-Anonymous-Id"]);
+  assert.equal(again["X-Anonymous-Id"], cs["X-Anonymous-Id"]);
+});
+
+test("网关头与 cornerstone：无 cna 不带 X-Anonymous-Id；UA 与 sec-ch-ua 自洽（不再自报脚本 UA）", () => {
+  const bare = buildCornerstone();
+  assert.equal("X-Anonymous-Id" in bare, false);
+  assert.match(bare.feTraceId, /^[0-9a-f-]{36}$/i);
+  assert.notEqual(buildCornerstone().feTraceId, bare.feTraceId);
+  assert.equal(anonymousIdFromCookie("cna=AbC%2F123; other=1"), "AbC/123");
+  assert.equal(anonymousIdFromCookie("other=1"), null);
+  const headers = baseHeaders();
+  assert.ok(!JSON.stringify(headers).includes("token-plan-quota"));
+  assert.match(headers["User-Agent"], /^Mozilla\/5\.0 \((Windows NT|Macintosh|X11).*Chrome\/\d+/);
+  assert.ok(headers["sec-ch-ua"].includes('"Chromium"'));
+  assert.match(headers["sec-ch-ua-platform"], /^"(Windows|macOS|Linux)"$/);
+  assert.equal(headers["sec-ch-ua-mobile"], "?0");
+  assert.equal(headers.DNT, "1");
+  // Edge UA → 提示头必须是 Edge 品牌 + 同主版本（与 Cookie 来源同一浏览器）
+  const edge = baseHeaders("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0");
+  assert.ok(edge["sec-ch-ua"].startsWith('"Microsoft Edge";v="159"'), edge["sec-ch-ua"]);
+  assert.ok(edge["sec-ch-ua"].includes('"Chromium";v="159"'));
+  assert.equal(edge["sec-ch-ua-platform"], '"Windows"');
+  // Firefox UA 不发 Chrome 提示（真实 Firefox 也不发），但 DNT 照旧
+  const ff = baseHeaders("Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0");
+  assert.equal("sec-ch-ua" in ff, false);
+  assert.equal(ff.DNT, "1");
 });
 
 // ═════════════════ A6-2 信封解包（02 §B7） ═════════════════
@@ -1543,7 +1810,9 @@ test("fetchQuota 五个失败模式：ConsoleNeedLogin / 非 JSON / HTTP 500 / 4
 
 // ═════════════════ A6-6 缓存：无凭证（结构性保证） ═════════════════
 
-test("quota-cache.json：原子写→读回，且不含任何凭证字段", async () => {
+test("quota-cache.json：原子写→读回，且不含任何凭证字段", () =>
+  // 独占缓存目录 + 串行：其他用例（server 帧）也会写 quota-cache.json，共用就会读到别人的快照
+  withIsolatedState({ ATP_STATE_DIR: "quota-cache-atomic" }, async () => {
   const snap = {
     ok: true,
     source: "browser-session",
@@ -1569,13 +1838,14 @@ test("quota-cache.json：原子写→读回，且不含任何凭证字段", asyn
 
   fs.writeFileSync(quotaCachePath(), JSON.stringify({ schemaVersion: 1, quota: { ok: true } }));
   assert.equal(await readQuotaCache(), null); // 旧 schema 不认
-});
+}));
 
-test("quota-cache 回放：读回一律标 source=cache（陈旧数据不冒充实时）", async () => {
-  await writeQuotaCache({ ok: true, source: "browser-session", fetchedAt: "2026-11-16T12:00:00.000Z", plan: null, window: null, addon: null, qwenwork: null, error: null });
-  const back = await readQuotaCache();
-  assert.equal(back.source, "cache");
-});
+test("quota-cache 回放：读回一律标 source=cache（陈旧数据不冒充实时）", () =>
+  withIsolatedState({ ATP_STATE_DIR: "quota-cache-replay" }, async () => {
+    await writeQuotaCache({ ok: true, source: "browser-session", fetchedAt: "2026-11-16T12:00:00.000Z", plan: null, window: null, addon: null, qwenwork: null, error: null });
+    const back = await readQuotaCache();
+    assert.equal(back.source, "cache");
+  }));
 
 test("凭证：401 之后下一次探针仍是 expired（死 Cookie 不再被读回）", async () => {
   let restored = 0;

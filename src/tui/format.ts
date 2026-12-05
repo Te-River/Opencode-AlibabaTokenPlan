@@ -2,6 +2,7 @@
 // 倒计时复用 core/rules 的 fmtHMS / fmtShortDur，不另写一份实现。
 
 import { fmtHMS, fmtShortDur } from "../core/rules";
+import { sortByOfficialOrder } from "../core/offer-order";
 import { formatTs } from "../core/quota/decode";
 import type { WindowView } from "../core/types";
 import type { QuotaSnapshot, QuotaWindow } from "../core/quota/types";
@@ -323,8 +324,8 @@ function factorOf(model: WindowModel): number {
   return Number.isFinite(factor) ? factor : Number.POSITIVE_INFINITY;
 }
 
-/** qwen 全在前，其余品牌随后；各组内折数升序、同折按模型名。侧栏与面板共用这一顺序。 */
-function orderedModels(models: WindowModel[]): WindowModel[] {
+/** 表序缺失时的既有规则：qwen 全在前，其余品牌随后，各组内折数升序、同折按模型名。 */
+function orderedByDiscount(models: WindowModel[]): WindowModel[] {
   return [...models].sort(
     (a, b) =>
       Number(isQwen(b)) - Number(isQwen(a)) ||
@@ -334,11 +335,19 @@ function orderedModels(models: WindowModel[]): WindowModel[] {
 }
 
 /**
- * 侧栏模型优惠行：qwen 优先、每行一个模型、最多三行；qwen 不足三个用其他品牌按折数升序补齐。
+ * 侧栏与面板共用顺序：跟随官方文档「支持的模型」表序（千问组自然在前），表外模型按名称跟在最后；
+ * 表序解析不到（modelOrder 为空）时退化为 orderedByDiscount。
+ */
+function orderedModels(models: WindowModel[], modelOrder: readonly string[]): WindowModel[] {
+  return sortByOfficialOrder(orderedByDiscount(models), modelOrder);
+}
+
+/**
+ * 侧栏模型优惠行：qwen 优先、每行一个模型、最多三行；qwen 不足三个用其他品牌按官方表序补齐。
  * 倒计时已提到额度下方的独立行，模型行不再拼它。
  */
-function sidebarModelLines(view: WindowView): string[] {
-  const ranked = orderedModels(view.models)
+function sidebarModelLines(view: WindowView, modelOrder: readonly string[]): string[] {
+  const ranked = orderedModels(view.models, modelOrder)
     .map((model) => ({ model, tier: tierOf(model) }))
     .filter((entry): entry is { model: WindowModel; tier: number } => entry.tier !== null);
   const picked = ranked.filter((entry) => isQwen(entry.model)).slice(0, 3);
@@ -370,7 +379,7 @@ export function sidebarLines(status: TokenPlanStatus, nowMs: number): string[] {
   const lines: string[] = [...quotaLines(status.quota, nowMs, status.usageSeries)];
   const near = nearestWindow(status.discount, nowMs);
   if (near) lines.push(sidebarCountdownLine(near, nowMs));
-  if (near) lines.push(...sidebarModelLines(near));
+  if (near) lines.push(...sidebarModelLines(near, status.discount.modelOrder));
   const view = status.quota.window;
   const periods = status.usagePeriods;
   if (view && periods) {
@@ -460,7 +469,7 @@ export function quotaRows(quota: QuotaSnapshot, nowMs: number, periods?: TokenPl
   return rows;
 }
 
-/** 面板「优惠窗口」段：最近窗口 + 窗口内全部模型；qwen 全在前，其余品牌随后，各按折数升序。 */
+/** 面板「优惠窗口」段：最近窗口 + 窗口内全部模型，按官方文档表序（表序缺失时 qwen 在前、折数升序）。 */
 export function discountRows(discount: DiscountSnapshot, nowMs: number): Row[] {
   const view = nearestWindow(discount, nowMs);
   if (!view) return [];
@@ -471,7 +480,7 @@ export function discountRows(discount: DiscountSnapshot, nowMs: number): Row[] {
       value: `${view.start}–${view.end} · ${windowCountdown(view, nowMs)}`,
     },
   ];
-  for (const model of orderedModels(view.models)) {
+  for (const model of orderedModels(view.models, discount.modelOrder)) {
     const prices = [model.effective ? `现价 ${model.effective}` : "", model.regular ? `原价 ${model.regular}` : ""]
       .filter(Boolean)
       .join(" / ");

@@ -17,6 +17,10 @@ export interface DiscountSnapshot {
   offers: OfferRule[];
   discounts: DiscountEntry[];
   notices: StatusFile["notices"];
+  /** 官方「支持的模型」表序（空数组 = 没解析到表头，排序退化为既有规则）。 */
+  modelOrder: string[];
+  /** 官方「套餐档位与定价」表：档位名 → 每月限额点数（空对象 = 解析失败）。 */
+  planCreditLimits: Record<string, number>;
 }
 
 export interface TokenPlanStatus {
@@ -49,6 +53,8 @@ export function buildDiscountSnapshot(now: Date = new Date(), document?: Persona
     offers: st.offers,
     discounts: st.discounts,
     notices: st.notices,
+    modelOrder: document?.modelOrder ?? [],
+    planCreditLimits: document?.planCreditLimits ?? {},
   };
 }
 

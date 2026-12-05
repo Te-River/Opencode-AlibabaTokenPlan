@@ -8,6 +8,7 @@ export * from "./text";
 export * from "./merge";
 export * from "./bailian-snapshot";
 export * from "./discount-doc";
+export * from "./offer-order";
 export * from "./status";
 export * from "./status-model";
 export * from "./quota/types";

@@ -25,10 +25,26 @@ export interface QuotaUsage {
   monthTokens?: number;
   weekTokens?: number;
   fiveHourTokens?: number;
+  /** 本计费月已消耗百分比：与 quota.window.usedPercent 同代同值（剩余 = 100 − 该值）。 */
+  monthConsumedPercent?: number;
   weekUsedPercent?: number;
   fiveHourUsedPercent?: number;
   resetTime: string | null;
   resetAtMs: number | null;
+}
+
+/**
+ * 计费月点数。优先服务端绝对值（per1Month{Used,Total}Credits → exact=true，与官方界面同源）；
+ * 服务端字段缺失时退回「官方定价表档位 × 百分比」估算（exact=false，GUI 要显示 `≈`）。
+ */
+export interface QuotaCredits {
+  total: number | null;
+  used: number | null;
+  remaining: number | null;
+  exact: boolean;
+  /** 服务端原值（未取整）；字段缺失 = null。 */
+  usedCredits: number | null;
+  totalCredits: number | null;
 }
 
 export interface QuotaPanelData {
@@ -43,7 +59,15 @@ export interface QuotaPanelData {
   };
   quota: QuotaSnapshot;
   usage: QuotaUsage;
+  /** 已按官方文档「支持的模型」表顺序排好 —— GUI 直接按数组顺序渲染，不要再重排。 */
   offers: QuotaOffer[];
+  credits: QuotaCredits;
+  /** 月额度点数是否精确来自服务端绝对值（等价 credits.exact）；GUI 用它决定点数前要不要 `≈`。 */
+  monthCreditsExact: boolean;
+  weekConsumedCredits: number | null;
+  fiveHourConsumedCredits: number | null;
+  /** 周期点数与周期百分比同源：本机采样差值（token 序列只作参考文字）。无本地样本 = null。 */
+  periodSource: "local" | null;
   notices: Array<{ kind: string; text: string }>;
 }
 

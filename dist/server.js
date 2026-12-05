@@ -116,17 +116,29 @@ var USAGE_KEYS = [
   { key: "per1MonthPercentage", window: "month" },
   { key: "per5HourPercentage", window: "5h" }
 ];
+function creditsPair(u, key) {
+  const sibling = (suffix) => {
+    const value = u[key.replace("Percentage", suffix)];
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+  };
+  const total = sibling("TotalCredits");
+  return { usedCredits: sibling("UsedCredits"), totalCredits: total && total > 0 ? total : null };
+}
 function pickUsageWindow(usageRaw) {
   const u = normalizeUsage(usageRaw);
   if (!u || typeof u !== "object") return null;
   for (const { key, window } of USAGE_KEYS) {
-    const used = ratioToPercent(u[key]);
+    const { usedCredits, totalCredits } = creditsPair(u, key);
+    const exact = usedCredits !== null && totalCredits !== null;
+    const used = exact ? Math.min(100, Math.max(0, usedCredits / totalCredits * 100)) : ratioToPercent(u[key]);
     if (used == null) continue;
     const resetRaw = u[key.replace("Percentage", "ResetTime")];
     return {
       window,
       usedPercent: used,
-      remainingPercent: round2(Math.max(0, 100 - used)),
+      remainingPercent: exact ? Math.min(100, Math.max(0, 100 - used)) : round2(Math.max(0, 100 - used)),
+      usedCredits,
+      totalCredits,
       resetTime: resetRaw == null || resetRaw === "" ? null : formatTs(resetRaw),
       resetAtMs: toEpochMs(resetRaw)
     };
@@ -183,7 +195,7 @@ function classifyError(e) {
 }
 
 // src/core/quota/request.ts
-import { randomBytes, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 var PAGE_URL = "https://bailian.console.aliyun.com/cn-beijing/subscription/token-plan/personal";
 var GATEWAY_ORIGIN = "https://bailian.console.aliyun.com";
 var REGION = "cn-beijing";
@@ -201,9 +213,38 @@ var COMMODITY = {
   solo: "sfm_tokenplansolo_public_cn",
   addon: "sfm_tokenplansoloaddon_public_cn"
 };
-function buildCornerstone() {
+var FALLBACK_CHROME_MAJOR = "131";
+function fallbackUserAgent(platform = process.platform) {
+  const os3 = platform === "darwin" ? "Macintosh; Intel Mac OS X 10_15_7" : platform === "win32" ? "Windows NT 10.0; Win64; x64" : "X11; Linux x86_64";
+  return `Mozilla/5.0 (${os3}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${FALLBACK_CHROME_MAJOR}.0.0.0 Safari/537.36`;
+}
+function clientHints(userAgent) {
+  const edge = /Edg\/(\d+)/.exec(userAgent);
+  const chrome = /Chrome\/(\d+)/.exec(userAgent);
+  const mobile = /Mobile|Android|iPhone/.test(userAgent);
+  if (!edge && !chrome) return {};
+  const major = (edge ?? chrome)[1];
+  const brands = edge ? `"Microsoft Edge";v="${major}", "Chromium";v="${major}", "Not/A)Brand";v="8"` : `"Chromium";v="${major}", "Google Chrome";v="${major}", "Not/A)Brand";v="8"`;
+  const platform = /Windows/.test(userAgent) ? '"Windows"' : /Mac OS X/.test(userAgent) ? '"macOS"' : '"Linux"';
   return {
-    feTraceId: randomUUID(),
+    "sec-ch-ua": brands,
+    "sec-ch-ua-platform": platform,
+    "sec-ch-ua-mobile": mobile ? "?1" : "?0"
+  };
+}
+function anonymousIdFromCookie(jar) {
+  const match = /(?:^|;\s*)cna=([^;\s]+)/.exec(jar);
+  if (!match) return null;
+  try {
+    return decodeURIComponent(match[1]) || null;
+  } catch {
+    return match[1] || null;
+  }
+}
+function buildCornerstone(anonymousId, traceId = randomUUID()) {
+  const id = typeof anonymousId === "string" ? anonymousId.trim() : "";
+  return {
+    feTraceId: traceId,
     feURL: PAGE_URL,
     protocol: "V2",
     console: "ONE_CONSOLE",
@@ -213,26 +254,29 @@ function buildCornerstone() {
     domain: "bailian.console.aliyun.com",
     consoleSite: "BAILIAN_ALIYUN",
     xsp_lang: "zh-CN",
-    "X-Anonymous-Id": randomBytes(18).toString("base64").replace(/[^A-Za-z0-9]/g, "").slice(0, 24).padEnd(24, "0")
+    ...id ? { "X-Anonymous-Id": id } : {}
   };
 }
 function buildGatewayUrl(api, channel = "data") {
   const q = new URLSearchParams({ action: "BroadScopeAspnGateway", product: "sfm_bailian", api, _v: "" });
   return `${channel === "cli" ? CLI_URL : DATA_URL}?${q.toString()}`;
 }
-function buildRequestBody(api, data, secToken2) {
-  const params = { Api: api, V: "1.0", Data: { ...data, cornerstoneParam: buildCornerstone() } };
+function buildRequestBody(api, data, secToken2, anonymousId) {
+  const params = { Api: api, V: "1.0", Data: { ...data, cornerstoneParam: buildCornerstone(anonymousId) } };
   const form = { params: JSON.stringify(params), region: REGION };
   if (secToken2) form.sec_token = secToken2;
   return new URLSearchParams(form).toString();
 }
-function baseHeaders() {
+function baseHeaders(userAgent) {
+  const ua = typeof userAgent === "string" && userAgent.trim() ? userAgent.trim() : fallbackUserAgent();
   return {
     Origin: GATEWAY_ORIGIN,
     Referer: PAGE_URL,
     "Content-Type": "application/x-www-form-urlencoded",
     Accept: "application/json",
-    "User-Agent": "token-plan-quota/1.0"
+    "User-Agent": ua,
+    DNT: "1",
+    ...clientHints(ua)
   };
 }
 
@@ -617,6 +661,11 @@ async function versionEndpoint(port, timeoutMs = 1e3) {
     return null;
   }
 }
+async function chromiumUserAgent(port) {
+  const v = await versionEndpoint(port);
+  const ua = typeof v?.userAgent === "string" ? v.userAgent.trim() : "";
+  return ua || null;
+}
 async function cdpReady(port) {
   const v = await versionEndpoint(port);
   const ws = typeof v?.webSocketDebuggerUrl === "string" ? v.webSocketDebuggerUrl : "";
@@ -933,7 +982,7 @@ async function restoreFromDisk() {
     const parsed = JSON.parse(plain);
     if (parsed?.kind === "cookie" && typeof parsed.jar === "string" && parsed.jar) {
       storage = "dpapi";
-      return { kind: "cookie", jar: parsed.jar, source: parsed.source ?? "browser-session" };
+      return { kind: "cookie", jar: parsed.jar, source: parsed.source ?? "browser-session", ...typeof parsed.ua === "string" && parsed.ua ? { ua: parsed.ua } : {} };
     }
     if (parsed?.kind === "bearer" && typeof parsed.token === "string" && parsed.token) {
       storage = "dpapi";
@@ -972,7 +1021,7 @@ function secToken() {
   return v ? v : void 0;
 }
 async function postWith(c, api, data, signal) {
-  const headers = baseHeaders();
+  const headers = baseHeaders(c.kind === "cookie" ? c.ua : void 0);
   if (c.kind === "bearer") headers.Authorization = `Bearer ${c.token}`;
   else headers.Cookie = c.jar;
   const link = linkAbort(signal, HTTP_TIMEOUT_MS);
@@ -980,7 +1029,7 @@ async function postWith(c, api, data, signal) {
     const res = await fetch(buildGatewayUrl(api, c.kind === "bearer" ? "cli" : "data"), {
       method: "POST",
       headers,
-      body: buildRequestBody(api, data, secToken()),
+      body: buildRequestBody(api, data, secToken(), c.kind === "cookie" ? anonymousIdFromCookie(c.jar) : null),
       signal: link.signal
     });
     if (!res.ok) {
@@ -1136,7 +1185,8 @@ async function waitForLogin(handle, signal, progress) {
     if (!jar || jar === lastJar) continue;
     lastJar = jar;
     progress({ phase: "verifying", secondsLeft: Math.ceil((deadline - Date.now()) / 1e3) });
-    const c = { kind: "cookie", jar, source: "browser-session" };
+    const ua = await chromiumUserAgent(handle.port);
+    const c = { kind: "cookie", jar, source: "browser-session", ...ua ? { ua } : {} };
     if ((await probeWith(c, signal)).ok) return c;
   }
   return null;
@@ -1213,6 +1263,10 @@ async function fetchQuota(opts = {}) {
 var PERSONAL_PLAN_OFFERS_URL = "https://help.aliyun.com/zh/model-studio/token-plan-personal-overview#tppo-h-models";
 var DOCUMENT_NAME = "\u5B98\u65B9\u6587\u6863 \xB7 Token Plan\uFF08\u4E2A\u4EBA\u7248\uFF09\u6982\u8FF0";
 var TIME_ZONE = "Asia/Shanghai";
+var MODEL_TABLE_HEADER = /模型\s*ID\s*[（(]\s*Model\s*ID\s*[）)]/;
+var MODEL_ID = /^(?:auto|(?:qwen|wan|deepseek|glm|happyhorse|decision-model)[-.\d][a-z0-9._-]*)$/i;
+var PRICING_SECTION = /套餐档位与定价|套餐档位/;
+var PLAN_TIERS = ["lite", "essential", "standard", "pro"];
 function htmlText(html) {
   const entities = {
     amp: "&",
@@ -1329,6 +1383,49 @@ function parseOffers(section, fetchedAt) {
   if (!offers.length) throw new Error("\u6587\u6863\u4E0D\u542B\u4EFB\u4F55\u53EF\u8BC6\u522B\u7684\u591C\u95F4\u6A21\u578B\u4F18\u60E0");
   return offers;
 }
+function parseModelOrder(section) {
+  const header = section.search(MODEL_TABLE_HEADER);
+  if (header < 0) return [];
+  const order = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const token of section.slice(header).matchAll(/[a-z0-9][a-z0-9._-]*/gi)) {
+    const id = token[0].toLowerCase();
+    if (!MODEL_ID.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    order.push(id);
+  }
+  return order;
+}
+function parsePlanCreditLimits(text) {
+  const start = text.search(PRICING_SECTION);
+  if (start < 0) return {};
+  const lower = text.slice(start).toLowerCase();
+  const marks = PLAN_TIERS.flatMap((tier) => {
+    const match = new RegExp(`(?:^|[^a-z0-9])${tier}(?:[^a-z0-9]|$)`).exec(lower);
+    return match ? [{ tier, at: match.index }] : [];
+  }).sort((a, b) => a.at - b.at);
+  const limits = {};
+  for (let i = 0; i < marks.length; i += 1) {
+    const from = marks[i].at;
+    const chunk = lower.slice(from, marks[i + 1]?.at ?? from + 240);
+    const value = /([\d][\d,]{2,})\s*(?:credits|点)/.exec(chunk);
+    if (!value) continue;
+    const credits = Number(value[1].replace(/,/g, ""));
+    if (Number.isFinite(credits) && credits >= 1e3 && credits <= 1e7) limits[marks[i].tier] = credits;
+  }
+  return limits;
+}
+function planTotalCredits(limits, specCode) {
+  const keys = Object.keys(limits);
+  if (keys.length < 2) return null;
+  const key = (specCode ?? "").toLowerCase().trim();
+  if (!key) return null;
+  for (const candidate of [key, ...key.split(/[^a-z0-9]+/)]) {
+    const value = limits[candidate];
+    if (Number.isFinite(value) && value > 0) return Math.round(value);
+  }
+  return null;
+}
 async function fetchPersonalPlanOffers(opts = {}) {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const response = await fetchImpl(PERSONAL_PLAN_OFFERS_URL, {
@@ -1343,7 +1440,65 @@ async function fetchPersonalPlanOffers(opts = {}) {
   const sectionEnd = rest.slice("\u652F\u6301\u7684\u6A21\u578B".length).search(/支持的模型内置工具|订阅管理/);
   const section = sectionEnd >= 0 ? rest.slice(0, sectionEnd + "\u652F\u6301\u7684\u6A21\u578B".length) : rest;
   const fetchedAt = (opts.now ?? /* @__PURE__ */ new Date()).toISOString();
-  return { offers: parseOffers(section, fetchedAt), fetchedAt, sourceUrl: PERSONAL_PLAN_OFFERS_URL };
+  return {
+    offers: parseOffers(section, fetchedAt),
+    modelOrder: parseModelOrder(section),
+    planCreditLimits: parsePlanCreditLimits(text),
+    fetchedAt,
+    sourceUrl: PERSONAL_PLAN_OFFERS_URL
+  };
+}
+
+// src/core/offer-order.ts
+function orderKeys(item) {
+  if (item.model) return [item.model.toLowerCase()];
+  return (item.models ?? []).map((model) => model.toLowerCase());
+}
+function orderName(item) {
+  return orderKeys(item)[0] ?? "";
+}
+function sortByOfficialOrder(items, modelOrder) {
+  if (!modelOrder.length || items.length < 2) return [...items];
+  const position = /* @__PURE__ */ new Map();
+  modelOrder.forEach((model, at) => {
+    const key = model.toLowerCase();
+    if (!position.has(key)) position.set(key, at);
+  });
+  const ranked = items.map((item, at) => {
+    let rank = Number.POSITIVE_INFINITY;
+    for (const key of orderKeys(item)) {
+      const index = position.get(key);
+      if (index !== void 0 && index < rank) rank = index;
+    }
+    return { item, at, rank };
+  });
+  ranked.sort((a, b) => {
+    if (a.rank !== b.rank) return a.rank - b.rank;
+    if (!Number.isFinite(a.rank)) return orderName(a.item).localeCompare(orderName(b.item)) || a.at - b.at;
+    return a.at - b.at;
+  });
+  return ranked.map((entry) => entry.item);
+}
+var MISSING = { used: null, remaining: null, exact: false, usedCredits: null, totalCredits: null };
+function computeCredits(window, docTotal) {
+  const usedRaw = window?.usedCredits ?? null;
+  const totalRaw = window?.totalCredits ?? null;
+  if (usedRaw !== null && totalRaw !== null) {
+    const total2 = Math.round(totalRaw);
+    const used2 = Math.round(usedRaw);
+    return { total: total2, used: used2, remaining: total2 - used2, exact: true, usedCredits: usedRaw, totalCredits: totalRaw };
+  }
+  if (docTotal === null || !window || !Number.isFinite(window.usedPercent)) {
+    return { total: docTotal, ...MISSING };
+  }
+  const total = Math.round(docTotal);
+  const used = Math.round(total * window.usedPercent / 100);
+  return { total, used, remaining: total - used, exact: false, usedCredits: usedRaw, totalCredits: totalRaw };
+}
+function periodCredits(usedPercent, totalCredits, samples) {
+  if (totalCredits === null || !Number.isFinite(totalCredits) || samples <= 0) return null;
+  if (usedPercent === null || usedPercent === void 0 || !Number.isFinite(usedPercent)) return null;
+  return Math.round(totalCredits * usedPercent / 100);
 }
 
 // src/core/bailian-snapshot.ts
@@ -1642,7 +1797,9 @@ function buildDiscountSnapshot(now = /* @__PURE__ */ new Date(), document) {
     windows: st.windows,
     offers: st.offers,
     discounts: st.discounts,
-    notices: st.notices
+    notices: st.notices,
+    modelOrder: document?.modelOrder ?? [],
+    planCreditLimits: document?.planCreditLimits ?? {}
   };
 }
 function buildMergedStatus(quota, now = /* @__PURE__ */ new Date(), document, periods, series) {
@@ -1683,6 +1840,9 @@ function projectQuota(s) {
       window: s.window.window,
       usedPercent: s.window.usedPercent,
       remainingPercent: s.window.remainingPercent,
+      // 旧缓存没有这两个字段 → null：点数退回文档档位估算，不拿 0 冒充。
+      usedCredits: s.window.usedCredits ?? null,
+      totalCredits: s.window.totalCredits ?? null,
       resetTime: s.window.resetTime ?? null,
       resetAtMs: s.window.resetAtMs ?? null
     } : null,
@@ -1693,7 +1853,8 @@ function projectQuota(s) {
 }
 async function writeQuotaCache(snap) {
   try {
-    const dir = stateDir();
+    const file = quotaCachePath();
+    const dir = path4.dirname(file);
     await fs3.promises.mkdir(dir, { recursive: true });
     const payload = JSON.stringify({
       schemaVersion: QUOTA_CACHE_SCHEMA,
@@ -1702,9 +1863,9 @@ async function writeQuotaCache(snap) {
       quota: projectQuota(snap)
     });
     if (Buffer.byteLength(payload, "utf8") > QUOTA_CACHE_CAP) return false;
-    const tmp = path4.join(dir, "quota-cache.json.tmp");
-    await fs3.promises.writeFile(tmp, payload);
-    await fs3.promises.rename(tmp, quotaCachePath());
+    const tmpFile = `${file}.tmp`;
+    await fs3.promises.writeFile(tmpFile, payload);
+    await fs3.promises.rename(tmpFile, file);
     return true;
   } catch {
     return false;
@@ -1855,6 +2016,15 @@ function recordUsageSample(sample) {
   } catch {
   }
 }
+function alignToGeneration(history, sample) {
+  return history.filter((s) => s.at !== sample.at && s.at <= sample.at).concat(sample);
+}
+function generationSample(snapshot, now) {
+  const window = snapshot.ok ? snapshot.window : null;
+  if (!window || !Number.isFinite(window.usedPercent)) return null;
+  const at = Date.parse(snapshot.fetchedAt);
+  return { at: Number.isFinite(at) ? at : now.getTime(), usedPercent: window.usedPercent, remainingPercent: window.remainingPercent };
+}
 function periodUsage(history, nowMs, windowMs) {
   const sinceMs = nowMs - windowMs;
   const inWindow = history.filter((s) => s.at >= sinceMs && s.at <= nowMs);
@@ -1870,20 +2040,22 @@ function periodUsage(history, nowMs, windowMs) {
 }
 
 // src/server/status.ts
-var STATUS_CACHE_MS = 3e4;
+var STATUS_CACHE_MS = 5e3;
 var REFRESH_TIMEOUT_MS = 6e4;
 var WEEK_MS = 7 * 24 * 60 * 60 * 1e3;
 var FIVE_HOUR_MS = 5 * 60 * 60 * 1e3;
 var cache = null;
 var inFlight = null;
+var defaultNow = () => /* @__PURE__ */ new Date();
 function invalidateQuotaPanel() {
   cache = null;
 }
-function getQuotaPanel(force = false) {
-  if (!force && cache && Date.now() - cache.at < STATUS_CACHE_MS) return Promise.resolve(cache.data);
+function getQuotaPanel(force = false, deps = {}) {
+  const now = (deps.now ?? defaultNow)().getTime();
+  if (!force && cache && now - cache.at < STATUS_CACHE_MS) return Promise.resolve(cache.data);
   if (inFlight) return inFlight;
-  const pending = refreshPanel().catch(() => fallbackPanel()).then((data) => {
-    cache = { at: Date.now(), data };
+  const pending = refreshPanel(deps).catch(() => fallbackPanel()).then((data) => {
+    cache = { at: now, data };
     return data;
   }).finally(() => {
     inFlight = null;
@@ -1891,13 +2063,13 @@ function getQuotaPanel(force = false) {
   inFlight = pending;
   return pending;
 }
-async function refreshPanel() {
-  const now = /* @__PURE__ */ new Date();
-  const credentialState = await probeCredential().catch(() => "none");
+async function refreshPanel(deps) {
+  const now = (deps.now ?? defaultNow)();
+  const credentialState = await (deps.credential ?? (() => probeCredential().catch(() => "none")))();
   const signal = AbortSignal.timeout(REFRESH_TIMEOUT_MS);
   const [quotaResult, documentResult] = await Promise.allSettled([
-    fetchQuota({ signal, deps: { credentialState: async () => credentialState } }),
-    fetchPersonalPlanOffers({ signal })
+    deps.quota ? deps.quota(signal) : fetchQuota({ signal, deps: { credentialState: async () => credentialState } }),
+    deps.document ? deps.document(signal) : fetchPersonalPlanOffers({ signal })
   ]);
   let snapshot = quotaResult.status === "fulfilled" ? quotaResult.value : failedSnapshot(now);
   let fromCache = false;
@@ -1908,18 +2080,16 @@ async function refreshPanel() {
       fromCache = true;
     }
   }
-  if (snapshot.ok && !fromCache && snapshot.window && Number.isFinite(snapshot.window.usedPercent)) {
-    recordUsageSample({
-      at: now.getTime(),
-      usedPercent: snapshot.window.usedPercent,
-      remainingPercent: snapshot.window.remainingPercent
-    });
-  }
-  const series = credentialState === "authorized" ? await fetchUsageSeries({ signal, resetAtMs: snapshot.window?.resetAtMs ?? null }) : null;
+  const generation = generationSample(snapshot, now);
+  if (generation && !fromCache) recordUsageSample(generation);
+  const resetAtMs = snapshot.window?.resetAtMs ?? null;
+  const series = credentialState !== "authorized" ? null : deps.series ? await deps.series(resetAtMs) : await fetchUsageSeries({ signal, resetAtMs });
   const history = snapshot.ok && snapshot.window ? readUsageHistory() : [];
+  const aligned = generation ? alignToGeneration(history, generation) : history;
+  const stamp = generation?.at ?? now.getTime();
   const periods = snapshot.ok && snapshot.window ? {
-    week: periodUsage(history, now.getTime(), WEEK_MS),
-    fiveHour: periodUsage(history, now.getTime(), FIVE_HOUR_MS)
+    week: periodUsage(aligned, stamp, WEEK_MS),
+    fiveHour: periodUsage(aligned, stamp, FIVE_HOUR_MS)
   } : void 0;
   const merged = buildMergedStatus(
     snapshot,
@@ -1937,10 +2107,14 @@ async function refreshPanel() {
   return toPanelData(merged, auth, fromCache);
 }
 function toPanelData(merged, auth, fromCache) {
+  const monthWindow = merged.quota.ok ? merged.quota.window : null;
+  const monthUsed = monthWindow && Number.isFinite(monthWindow.usedPercent) ? monthWindow.usedPercent : null;
   const usage = {
     ...merged.usageSeries?.tokensMonth !== void 0 ? { monthTokens: merged.usageSeries.tokensMonth } : {},
     ...merged.usageSeries?.tokens7d !== void 0 ? { weekTokens: merged.usageSeries.tokens7d } : {},
     ...merged.usageSeries?.tokens5h !== void 0 ? { fiveHourTokens: merged.usageSeries.tokens5h } : {},
+    // 月额度已消耗 = 本轮快照的 usedPercent，与「剩余」同源；不再是另一代的数据。
+    ...monthUsed !== null ? { monthConsumedPercent: monthUsed } : {},
     ...merged.usagePeriods ? {
       weekUsedPercent: merged.usagePeriods.week.usedPercent,
       fiveHourUsedPercent: merged.usagePeriods.fiveHour.usedPercent
@@ -1948,26 +2122,41 @@ function toPanelData(merged, auth, fromCache) {
     resetTime: merged.quota.window?.resetTime ?? null,
     resetAtMs: merged.quota.window?.resetAtMs ?? null
   };
-  const offers = merged.discount.offers.filter((rule) => rule.factor !== void 0).flatMap(
-    (rule) => rule.models.map((model) => ({
-      model,
-      label: rule.label,
-      ...rule.factor !== void 0 ? { factor: rule.factor } : {},
-      ...rule.baseFactor !== void 0 ? { baseFactor: rule.baseFactor } : {},
-      ...rule.window ? { window: rule.window } : {},
-      ...rule.note ? { note: rule.note } : {},
-      links: rule.links
-    }))
+  const offers = sortByOfficialOrder(
+    merged.discount.offers.filter((rule) => rule.factor !== void 0).flatMap(
+      (rule) => rule.models.map((model) => ({
+        model,
+        label: rule.label,
+        ...rule.factor !== void 0 ? { factor: rule.factor } : {},
+        ...rule.baseFactor !== void 0 ? { baseFactor: rule.baseFactor } : {},
+        ...rule.window ? { window: rule.window } : {},
+        ...rule.note ? { note: rule.note } : {},
+        links: rule.links
+      }))
+    ),
+    merged.discount.modelOrder
   );
+  const docTotal = planTotalCredits(merged.discount.planCreditLimits, merged.quota.plan?.specCode);
+  const credits = computeCredits(monthWindow, docTotal);
+  const periods = merged.usagePeriods;
+  const weekConsumedCredits = periods ? periodCredits(periods.week.usedPercent, credits.total, periods.week.samples) : null;
+  const fiveHourConsumedCredits = periods ? periodCredits(periods.fiveHour.usedPercent, credits.total, periods.fiveHour.samples) : null;
   const notices = merged.discount.notices.map((notice) => ({ kind: notice.kind, text: notice.text }));
   if (fromCache) notices.push({ kind: "cache", text: "\u5B9E\u65F6\u989D\u5EA6\u83B7\u53D6\u5931\u8D25 \xB7 \u663E\u793A\u6700\u8FD1\u4E00\u6B21\u7F13\u5B58\u5FEB\u7167" });
+  if (monthUsed !== null && credits.total === null) notices.push({ kind: "credits", text: "\u672A\u80FD\u786E\u5B9A\u5957\u9910\u603B\u70B9\u6570 \xB7 \u4EC5\u663E\u793A\u767E\u5206\u6BD4" });
   return {
-    version: "0.3.1",
+    version: "0.3.2",
     fetchedAt: merged.updatedAt,
     auth,
     quota: merged.quota,
     usage,
     offers,
+    credits,
+    monthCreditsExact: credits.exact,
+    weekConsumedCredits,
+    fiveHourConsumedCredits,
+    // 本机观测标记：周期点数与周期百分比同源（本地采样差值），GUI 据此写「本机」提示
+    periodSource: weekConsumedCredits !== null || fiveHourConsumedCredits !== null ? "local" : null,
     notices
   };
 }
@@ -1985,12 +2174,17 @@ function failedSnapshot(now) {
 }
 function fallbackPanel() {
   return {
-    version: "0.3.1",
+    version: "0.3.2",
     fetchedAt: (/* @__PURE__ */ new Date()).toISOString(),
     auth: { state: "none", source: null, storage: "none" },
     quota: failedSnapshot(/* @__PURE__ */ new Date()),
     usage: { resetTime: null, resetAtMs: null },
     offers: [],
+    credits: { total: null, used: null, remaining: null, exact: false, usedCredits: null, totalCredits: null },
+    monthCreditsExact: false,
+    weekConsumedCredits: null,
+    fiveHourConsumedCredits: null,
+    periodSource: null,
     notices: [{ kind: "error", text: "\u989D\u5EA6\u72B6\u6001\u6784\u5EFA\u5931\u8D25 \xB7 \u8BF7\u7A0D\u540E\u91CD\u8BD5" }]
   };
 }

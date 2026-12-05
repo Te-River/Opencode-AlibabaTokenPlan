@@ -25,8 +25,12 @@ export type AdapterId = "cdp-own-profile" | "firefox-sqlite" | "manual-paste" | 
 
 export interface QuotaWindow {
   window: QuotaWindowKey; // pick_usage_window 命中的键（week > month > 5h）
-  usedPercent: number; // 0–100，2 位小数
-  remainingPercent: number; // 0–100，2 位小数
+  usedPercent: number; // 0–100；有点数绝对值时 = usedCredits/totalCredits×100（原始浮点，不提前舍入）
+  remainingPercent: number; // 0–100 = 100 − usedPercent
+  /** 服务端直接给的已用点数（per1MonthUsedCredits 等）；缺失 = null，不用文档档位猜。 */
+  usedCredits: number | null;
+  /** 服务端直接给的本期总点数（per1MonthTotalCredits 等）；缺失 = null。 */
+  totalCredits: number | null;
   resetTime: string | null; // "YYYY-MM-DD HH:MM:SS"（本地时区，02 format_ts）
   resetAtMs: number | null; // TUI 秒级倒计时用；无法解析=null
 }

@@ -6,10 +6,11 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { classifyError, GatewayError, unwrap } from "./decode";
-import { API, COMMODITY, baseHeaders, buildGatewayUrl, buildRequestBody } from "./request";
+import { API, COMMODITY, anonymousIdFromCookie, baseHeaders, buildGatewayUrl, buildRequestBody } from "./request";
 import { redact } from "./redact";
 import {
   closeChromium,
+  chromiumUserAgent,
   detect,
   launchChromium,
   legacyStateRoot,
@@ -24,7 +25,10 @@ import {
 import type { DefaultBrowserResolver } from "./default-browser";
 import type { AdapterId, BrowserCandidate, QuotaError, QuotaErrorKind, QuotaSource } from "./types";
 
-export type Cred = { kind: "cookie"; jar: string; source: QuotaSource } | { kind: "bearer"; token: string; source: QuotaSource };
+/** ua = 授权那台浏览器的真实 UA（只在 CDP 路径拿得到）；它与 Cookie 必须成对使用，见 request.baseHeaders。 */
+export type Cred =
+  | { kind: "cookie"; jar: string; source: QuotaSource; ua?: string }
+  | { kind: "bearer"; token: string; source: QuotaSource };
 
 export type CredentialState = "authorized" | "awaiting-login" | "manual-needed" | "expired" | "none";
 /** storage：本次授权是否真的落盘（dpapi=重启可恢复；session=只在内存，重启即丢）。 */
@@ -146,7 +150,7 @@ async function restoreFromDisk(): Promise<Cred | null> {
     const parsed = JSON.parse(plain) as any;
     if (parsed?.kind === "cookie" && typeof parsed.jar === "string" && parsed.jar) {
       storage = "dpapi";
-      return { kind: "cookie", jar: parsed.jar, source: parsed.source ?? "browser-session" };
+      return { kind: "cookie", jar: parsed.jar, source: parsed.source ?? "browser-session", ...(typeof parsed.ua === "string" && parsed.ua ? { ua: parsed.ua } : {}) };
     }
     if (parsed?.kind === "bearer" && typeof parsed.token === "string" && parsed.token) {
       storage = "dpapi";
@@ -194,7 +198,8 @@ function secToken(): string | undefined {
 }
 
 async function postWith(c: Cred, api: string, data: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
-  const headers = baseHeaders();
+  // UA / 客户端提示与 Cookie 来源保持一致；X-Anonymous-Id 只用 jar 里真实的 cna。
+  const headers = baseHeaders(c.kind === "cookie" ? c.ua : undefined);
   if (c.kind === "bearer") headers.Authorization = `Bearer ${c.token}`;
   else headers.Cookie = c.jar;
   const link = linkAbort(signal, HTTP_TIMEOUT_MS);
@@ -202,7 +207,7 @@ async function postWith(c: Cred, api: string, data: Record<string, unknown>, sig
     const res = await fetch(buildGatewayUrl(api, c.kind === "bearer" ? "cli" : "data"), {
       method: "POST",
       headers,
-      body: buildRequestBody(api, data, secToken()),
+      body: buildRequestBody(api, data, secToken(), c.kind === "cookie" ? anonymousIdFromCookie(c.jar) : null),
       signal: link.signal,
     });
     if (!res.ok) {
@@ -406,7 +411,9 @@ async function waitForLogin(
     if (!jar || jar === lastJar) continue;
     lastJar = jar;
     progress({ phase: "verifying", secondsLeft: Math.ceil((deadline - Date.now()) / 1000) });
-    const c: Cred = { kind: "cookie", jar, source: "browser-session" };
+    // 与 Cookie 同一台浏览器的 UA：落盘后每次请求都用它，指纹才对得上
+    const ua = await chromiumUserAgent(handle.port);
+    const c: Cred = { kind: "cookie", jar, source: "browser-session", ...(ua ? { ua } : {}) };
     if ((await probeWith(c, signal)).ok) return c;
   }
   return null;

@@ -28,7 +28,7 @@ export default Plugin.define({
       title: "Token Plan",
       entries: [
         { id: "quota", title: "额度与消耗", description: "月额度、近 7 天、近 5 小时" },
-        { id: "discounts", title: "模型折扣", description: "qwen 优先的折扣窗口" },
+        { id: "discounts", title: "模型折扣", description: "按官方页面顺序的折扣窗口" },
         { id: "auth", title: "授权状态", description: "授权 / 重新授权 / 退出登录" },
       ],
       render: () => (

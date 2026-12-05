@@ -11,7 +11,9 @@ import type { QuotaStore } from "./store";
 import {
   PALETTE,
   clockText,
+  consumedCredits,
   consumedPercent,
+  creditsPair,
   discountFolds,
   percent,
   remainingOf,
@@ -63,6 +65,26 @@ const PILL: JSX.CSSProperties = {
   "font-size": "12px",
   "white-space": "nowrap",
 };
+/** 折扣组头（11px 次要色，单行截断）；来源段沿用同色，只加下划线表示可点。 */
+const GROUP_META: JSX.CSSProperties = {
+  "font-size": "11px",
+  opacity: 0.55,
+  "min-width": 0,
+  overflow: "hidden",
+  "text-overflow": "ellipsis",
+  "white-space": "nowrap",
+};
+const GROUP_META_LINK: JSX.CSSProperties = {
+  color: "inherit",
+  "text-decoration": "underline",
+  cursor: "pointer",
+};
+/** 组底来源行：与组头同层级，块级才能让 `<a>` 也走 ellipsis。 */
+const GROUP_SOURCE: JSX.CSSProperties = {
+  ...GROUP_META,
+  display: "block",
+  "margin-top": "4px",
+};
 const INPUT: JSX.CSSProperties = {
   width: "100%",
   "box-sizing": "border-box",
@@ -96,49 +118,50 @@ const PHASE_LABEL: Record<LoginPhase, string> = {
 
 const MAX_OFFERS = 8;
 
-function isQwen(model: string): boolean {
-  return model.toLowerCase().startsWith("qwen");
-}
-
-function factorOf(offer: QuotaPanelOffer): number {
-  const factor = offer.factor;
-  return factor !== undefined && Number.isFinite(factor) ? factor : Number.POSITIVE_INFINITY;
-}
-
-/** qwen 全部在前，其余品牌随后；组内按折数升序、同折按模型名。 */
-function orderedOffers(offers: readonly QuotaPanelOffer[]): QuotaPanelOffer[] {
-  return [...offers].sort(
-    (a, b) =>
-      Number(isQwen(b.model)) - Number(isQwen(a.model)) ||
-      factorOf(a) - factorOf(b) ||
-      a.model.localeCompare(b.model),
-  );
-}
+/** 既无活动名又无时段的折扣落进同一个空 key 桶；组头没有任何可显示信息时才用它兜底。 */
+const OTHERS_LABEL = "其他优惠";
 
 interface OfferGroup {
   key: string;
   label: string;
   window?: NonNullable<QuotaPanelOffer["window"]>;
+  note?: string;
   links: string[];
   offers: QuotaPanelOffer[];
 }
 
-/** 同一活动（label）+ 同一时段的模型归为一组：时段与来源只显示一次。 */
+/** 同活动 + 同时段 + 同折扣归一组（共享信息上移到组头）；组序 = server 数组首次出现顺序，绝不按折扣重排。 */
 function groupOffers(offers: readonly QuotaPanelOffer[]): OfferGroup[] {
   const groups = new Map<string, OfferGroup>();
   for (const offer of offers) {
     const window = offer.window;
-    const key = `${offer.label}\u0000${window?.start ?? ""}\u0000${window?.end ?? ""}\u0000${window?.tz ?? ""}`;
+    const key = `${offer.label}\u0000${window?.start ?? ""}\u0000${window?.end ?? ""}\u0000${offer.factor ?? ""}`;
     let group = groups.get(key);
     if (!group) {
-      group = { key, label: offer.label ?? "", window, links: [], offers: [] };
+      group = { key, label: offer.label ?? "", window, note: offer.note, links: [], offers: [] };
       groups.set(key, group);
     }
     group.offers.push(offer);
     for (const link of offer.links ?? []) if (!group.links.includes(link)) group.links.push(link);
     group.window ??= window;
+    group.note ??= offer.note;
   }
   return [...groups.values()];
+}
+
+/** 组头：只有折扣名与时段（来源挪到组底单独一行，避免长文案把组头挤到换行）。 */
+function headParts(group: OfferGroup): string[] {
+  const parts: string[] = [];
+  if (group.label) parts.push(group.label);
+  if (group.window?.start || group.window?.end) {
+    parts.push(`${group.window?.start ?? ""}–${group.window?.end ?? ""}`);
+  }
+  return parts.length > 0 ? parts : [OTHERS_LABEL];
+}
+
+/** 组底来源行文案：优先 note（core 侧 note 自带「官方文档 · …」），无 note 但有链接时落回「官方文档」。 */
+function groupSource(group: OfferGroup): string | undefined {
+  return group.note ?? (group.links[0] ? "官方文档" : undefined);
 }
 
 function storageText(storage: "dpapi" | "session" | "none"): string {
@@ -163,6 +186,7 @@ function MeterBar(props: {
     <div
       style={{
         display: "flex",
+        width: "100%",
         height: "8px",
         "border-radius": "999px",
         overflow: "hidden",
@@ -186,7 +210,10 @@ function MetricCard(props: {
   usedPercent?: number;
   periodPercent?: number;
   periodColor?: string;
-  footer?: string;
+  /** 进度条下方一行：左（重置 / 合计 Token）、右（点数，靠右同列）；空段不渲染。 */
+  pointsLeft?: string;
+  pointsRight?: string;
+  pointsRightColor?: string;
 }): JSX.Element {
   return (
     <div style={CARD}>
@@ -213,18 +240,33 @@ function MetricCard(props: {
           />
         </div>
       </Show>
-      <Show when={props.footer}>
+      <Show when={props.pointsLeft || props.pointsRight}>
         <div
           style={{
+            display: "flex",
+            "align-items": "baseline",
+            "justify-content": "space-between",
+            gap: "8px",
             "margin-top": "6px",
-            "font-size": "11px",
-            opacity: 0.55,
-            overflow: "hidden",
-            "text-overflow": "ellipsis",
-            "white-space": "nowrap",
+            "min-width": 0,
           }}
         >
-          {props.footer}
+          <Show when={props.pointsLeft}>
+            <span style={{ ...ELLIPSIS, "font-size": "12px" }}>{props.pointsLeft}</span>
+          </Show>
+          <Show when={props.pointsRight}>
+            <span
+              style={{
+                ...MONO,
+                "font-size": "12px",
+                "text-align": "right",
+                "white-space": "nowrap",
+                color: props.pointsRightColor ?? PALETTE.muted,
+              }}
+            >
+              {props.pointsRight}
+            </span>
+          </Show>
         </div>
       </Show>
     </div>
@@ -269,7 +311,13 @@ function UsageCards(props: { store: QuotaStore }): JSX.Element {
         const weekday = usage.weekUsedPercent;
         const fiveHour = usage.fiveHourUsedPercent;
 
-        const monthFooter = [
+        // 点数来自 server（credits / 两档消耗）；字段缺失或为 null 就只少渲染该段，不显示 null/NaN、也不猜数。
+        const credits = d().credits;
+        const weekCredits = d().weekConsumedCredits;
+        const fiveHourCredits = d().fiveHourConsumedCredits;
+
+        // 月额度副行左侧：`重置 2026-12-30 00:00 · 合计 719.63M Token`，缺一段就只留另一段。
+        const monthMeta = [
           w.resetTime
             ? `重置 ${w.resetTime.slice(0, 16)}`
             : w.resetAtMs !== null
@@ -281,13 +329,21 @@ function UsageCards(props: { store: QuotaStore }): JSX.Element {
           .join(" · ");
 
         return (
-          <div style={{ display: "flex", "flex-direction": "column", gap: "10px" }}>
+          <div
+            style={{
+              display: "grid",
+              "grid-template-columns": "repeat(auto-fit, minmax(260px, 1fr))",
+              gap: "12px",
+              "align-items": "start",
+            }}
+          >
             <MetricCard
               label="月额度"
               value={`剩 ${percent(remainingOf(w.usedPercent))}`}
               valueColor={severityColor(w.usedPercent)}
               usedPercent={w.usedPercent}
-              footer={monthFooter}
+              pointsLeft={monthMeta || undefined}
+              pointsRight={creditsPair(credits?.remaining, credits?.total) || undefined}
             />
             <MetricCard
               label="近 7 天"
@@ -297,7 +353,9 @@ function UsageCards(props: { store: QuotaStore }): JSX.Element {
               usedPercent={weekday === undefined ? undefined : w.usedPercent}
               periodPercent={weekday}
               periodColor={PALETTE.warning}
-              footer={tokenTotal(usage.weekTokens) ? `合计 ${tokenTotal(usage.weekTokens)}` : undefined}
+              pointsLeft={tokenTotal(usage.weekTokens) ? `合计 ${tokenTotal(usage.weekTokens)}` : undefined}
+              pointsRight={consumedCredits(weekCredits) || undefined}
+              pointsRightColor={PALETTE.warning}
             />
             <MetricCard
               label="近 5 小时"
@@ -307,7 +365,11 @@ function UsageCards(props: { store: QuotaStore }): JSX.Element {
               usedPercent={fiveHour === undefined ? undefined : w.usedPercent}
               periodPercent={fiveHour}
               periodColor={PALETTE.cyan}
-              footer={tokenTotal(usage.fiveHourTokens) ? `合计 ${tokenTotal(usage.fiveHourTokens)}` : undefined}
+              pointsLeft={
+                tokenTotal(usage.fiveHourTokens) ? `合计 ${tokenTotal(usage.fiveHourTokens)}` : undefined
+              }
+              pointsRight={consumedCredits(fiveHourCredits) || undefined}
+              pointsRightColor={PALETTE.cyan}
             />
           </div>
         );
@@ -317,7 +379,8 @@ function UsageCards(props: { store: QuotaStore }): JSX.Element {
 }
 
 function DiscountSection(props: { ctx: Context; store: QuotaStore }): JSX.Element {
-  const all = () => orderedOffers(props.store.data()?.offers ?? []);
+  // 顺序信任 server（官方页面顺序）：不重排，只按返回顺序截断前 MAX_OFFERS 项。
+  const all = () => props.store.data()?.offers ?? [];
   const visible = () => all().slice(0, MAX_OFFERS);
   const hidden = () => Math.max(0, all().length - MAX_OFFERS);
   const groups = () => groupOffers(visible());
@@ -326,70 +389,72 @@ function DiscountSection(props: { ctx: Context; store: QuotaStore }): JSX.Elemen
     <section style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
       <div style={{ display: "flex", "align-items": "baseline", "justify-content": "space-between", gap: "8px" }}>
         <span style={{ "font-size": "13px", "font-weight": "600" }}>模型折扣</span>
-        <span style={{ "font-size": "11px", opacity: 0.55 }}>qwen 优先</span>
+        <span style={{ "font-size": "11px", opacity: 0.55 }}>官方顺序</span>
       </div>
       <Show
         when={visible().length > 0}
         fallback={<div style={{ "font-size": "11px", opacity: 0.55 }}>暂无折扣窗口数据</div>}
       >
-        <div style={{ display: "flex", "flex-direction": "column", gap: "8px" }}>
+        <div
+          style={{
+            display: "grid",
+            "grid-template-columns": "repeat(auto-fill, minmax(320px, 1fr))",
+            // 行间距 10px 表达「组与组之间」，列间距保持 8px；组头不再混进模型行右侧。
+            gap: "10px 8px",
+            "align-items": "start",
+          }}
+        >
           <For each={groups()}>
-            {(group) => (
-              <div style={{ display: "flex", "flex-direction": "column", gap: "8px", "min-width": 0 }}>
-                <For each={group.offers}>
-                  {(offer, index) => (
-                    <div style={{ display: "flex", "align-items": "center", gap: "8px", "min-width": 0 }}>
-                      <span
-                        style={{
-                          ...MONO,
-                          "font-size": "13px",
-                          flex: "1 1 auto",
-                          "min-width": 0,
-                          overflow: "hidden",
-                          "text-overflow": "ellipsis",
-                          "white-space": "nowrap",
-                        }}
-                      >
-                        {offer.model}
-                      </span>
-                      <Show when={offer.factor !== undefined}>
-                        <span style={PILL}>{discountFolds(offer.factor)}</span>
-                      </Show>
-                      <Show when={index() === 0 ? group.window : undefined}>
-                        {(window) => (
-                          <span style={{ "font-size": "11px", opacity: 0.55, "white-space": "nowrap" }}>
-                            {window().start}–{window().end}
+            {(group) => {
+              const source = groupSource(group);
+              const link = group.links[0];
+              return (
+                <div style={{ display: "flex", "flex-direction": "column", "min-width": 0 }}>
+                  <div style={GROUP_META}>{headParts(group).join(" · ")}</div>
+                  <div style={{ display: "flex", "flex-direction": "column", gap: "4px", "margin-top": "4px" }}>
+                    <For each={group.offers}>
+                      {(offer) => (
+                        <div style={{ display: "flex", "align-items": "center", gap: "8px", "min-width": 0 }}>
+                          <span
+                            style={{
+                              ...MONO,
+                              "font-size": "13px",
+                              flex: "1 1 auto",
+                              "min-width": 0,
+                              overflow: "hidden",
+                              "text-overflow": "ellipsis",
+                              "white-space": "nowrap",
+                            }}
+                          >
+                            {offer.model}
                           </span>
-                        )}
-                      </Show>
-                    </div>
-                  )}
-                </For>
-                <Show when={group.links.length > 0 || group.label.length > 0}>
-                  <Show
-                    when={group.links[0]}
-                    fallback={<span style={{ "font-size": "11px", opacity: 0.55 }}>官方文档 · {group.label}</span>}
-                  >
-                    {(link) => (
-                      <a
-                        style={{
-                          "font-size": "11px",
-                          opacity: 0.55,
-                          "text-decoration": "underline",
-                          cursor: "pointer",
-                          overflow: "hidden",
-                          "text-overflow": "ellipsis",
-                          "white-space": "nowrap",
-                        }}
-                        onClick={() => props.ctx.system.openExternal(link())}
-                      >
-                        官方文档{group.label ? ` · ${group.label}` : ""}
-                      </a>
-                    )}
+                          <Show when={offer.factor !== undefined}>
+                            <span style={PILL}>{discountFolds(offer.factor)}</span>
+                          </Show>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                  <Show when={source}>
+                    <Show
+                      when={link}
+                      fallback={
+                        <div style={GROUP_SOURCE}>{source}</div>
+                      }
+                    >
+                      {(href) => (
+                        <a
+                          style={{ ...GROUP_SOURCE, ...GROUP_META_LINK }}
+                          onClick={() => props.ctx.system.openExternal(href())}
+                        >
+                          {source}
+                        </a>
+                      )}
+                    </Show>
                   </Show>
-                </Show>
-              </div>
-            )}
+                </div>
+              );
+            }}
           </For>
         </div>
         <Show when={hidden() > 0}>
@@ -602,8 +667,8 @@ export function Dashboard(props: DashboardProps): JSX.Element {
         "flex-direction": "column",
         gap: "12px",
         width: "100%",
-        "max-width": "560px",
-        margin: "0 auto",
+        "max-width": "1100px",
+        margin: "0",
         padding: props.mode === "panel" ? "16px 18px 24px" : "0",
         "min-width": 0,
         "box-sizing": "border-box",
