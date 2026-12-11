@@ -61,6 +61,8 @@ export interface QuotaPanelData {
     state: CredentialState;
     source: QuotaSource | null;
     storage: CredentialStorage;
+    /** 掉线后的一次静默自愈：attemptedAt = 上次尝试时刻（epoch ms，未试过 = null），ok = 是否成功。 */
+    recovery: { attemptedAt: number | null; ok: boolean | null };
   };
   quota: QuotaSnapshot;
   usage: QuotaUsage;

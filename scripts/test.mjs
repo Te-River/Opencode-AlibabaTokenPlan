@@ -766,6 +766,7 @@ test("server 一帧：月额度 / 周期 / 点数同代；5s 内命中缓存整�
     const first = await server.getQuotaPanel(true, deps);
     assert.equal(first.fetchedAt, new Date(T0).toISOString()); // 时间戳跟着快照，不是构建时刻
     assert.equal(first.fromCache, false);
+    assert.deepEqual(first.auth.recovery, { attemptedAt: null, ok: null }); // 没自愈过也要有形状，GUI 不必判空
     assert.equal(first.usage.monthConsumedPercent, 8.2);
     assert.equal(first.usage.weekStartUsedPercent, 8.2); // 只有一条样本：起点即当前值
     assert.equal(first.usage.fiveHourStartUsedPercent, 8.2);
@@ -846,6 +847,7 @@ test("server 缓存回放：fetchedAt 用缓存那条的抓取时刻、fromCache
       now: () => new Date(clock),
     });
     assert.equal(panel.fromCache, true);
+    assert.deepEqual(panel.auth.recovery, { attemptedAt: null, ok: null });
     assert.equal(panel.fetchedAt, staleAt); // 旧数据绝不标成「刚刚」
     assert.equal(panel.usage.monthConsumedPercent, 8.8);
     assert.equal(panel.monthCreditsExact, true);
@@ -1905,9 +1907,10 @@ test("quota-cache 回放：读回一律标 source=cache（陈旧数据不冒充�
     assert.equal(back.source, "cache");
   }));
 
-test("凭证：401 之后下一次探针仍是 expired（死 Cookie 不再被读回）", async () => {
+test("凭证：401 后先试一次静默自愈，失败进 6 小时冷却；冷却过后成功即无感恢复", async () => {
   let restored = 0;
   let invalidated = 0;
+  let recoveries = 0;
   const deadCred = { kind: "cookie", jar: "a=1; b=2", source: "browser-session" };
   const deps401 = {
     request: async () => {
@@ -1920,12 +1923,35 @@ test("凭证：401 之后下一次探针仍是 expired（死 Cookie 不再被读
     invalidate: () => {
       invalidated++;
     },
+    // 假「浏览器恢复」：测试绝不启动真浏览器、绝不读真实 profile
+    recovery: async () => {
+      recoveries++;
+      return null;
+    },
+    now: () => 1_700_000_000_000,
   };
-  await assert.rejects(core.consoleRequest(API.subscription, {}, new AbortController().signal, deps401));
-  assert.equal(invalidated, 1, "落盘凭证必须被作废");
-  const state = await core.probeCredential(deps401);
-  assert.equal(state, "expired"); // 修复前这里会重新读盘并回到 authorized
-  assert.equal(restored, 1, "第二轮不得再读盘");
+  try {
+    await assert.rejects(core.consoleRequest(API.subscription, {}, new AbortController().signal, deps401));
+    assert.equal(invalidated, 1, "落盘凭证必须被作废");
+    assert.equal(await core.probeCredential(deps401), "expired"); // 修复前这里会重新读盘并回到 authorized
+    assert.equal(recoveries, 1, "掉线后必须试一次静默自愈");
+    assert.equal(restored, 1, "自愈失败不得再读盘");
+    assert.equal(await core.probeCredential(deps401), "expired");
+    assert.equal(recoveries, 1, "冷却期内不得重复自愈（不再起浏览器 / PowerShell）");
+    assert.deepEqual(core.credentialRecoveryInfo(), { attemptedAt: 1_700_000_000_000, ok: false });
+    // 冷却期过后允许再试一次；这次成功 → 状态直接回到 authorized 并落盘
+    deps401.now = () => 1_700_000_000_000 + 7 * 3_600_000;
+    deps401.recovery = async () => {
+      recoveries++;
+      return { kind: "cookie", jar: "fresh=1; cna=abc", source: "browser-session" };
+    };
+    assert.equal(await core.probeCredential(deps401), "authorized");
+    assert.equal(recoveries, 2);
+    assert.equal(core.credentialSource(), "browser-session");
+    assert.deepEqual(core.credentialRecoveryInfo(), { attemptedAt: null, ok: null }); // 成功后清掉失败标记
+  } finally {
+    await core.forgetCredential();
+  }
 });
 
 // ═════════════════ A6-7 detect()：候选表 + 假 home 目录 ═════════════════

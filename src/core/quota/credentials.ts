@@ -44,6 +44,12 @@ let cred: Cred | null = null;
 let state: CredentialState = "none";
 let storage: CredentialStorage = "none";
 
+// expired 自愈节流：一次失败后 6 小时内不再起浏览器/PowerShell；单次恢复流程总超时 20s。
+const RECOVERY_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+const RECOVERY_TIMEOUT_MS = 20_000;
+let lastRecoveryAttempt: number | null = null;
+let lastRecoveryOk: boolean | null = null;
+
 const fail = (kind: QuotaErrorKind, message: string): LoginResult => ({ ok: false, kind, message: redact(message).slice(0, 120) });
 
 // ───────────────────────── 落盘（Δ5 / r5 Δ1） ─────────────────────────
@@ -104,6 +110,9 @@ function runPowerShell(script: string, secret: string): Promise<string | null> {
 
 /** 落盘：Windows DPAPI(CurrentUser) 可用 → 写密文；否则只在内存（重启需重新授权）。结果记录到 storage。 */
 async function persist(): Promise<"dpapi" | "session"> {
+  // 每次真正建立授权（含自愈成功）都清掉自愈节流与失败标记：下次掉线可以立刻再自愈一次
+  lastRecoveryAttempt = null;
+  lastRecoveryOk = null;
   if (!cred || process.platform !== "win32") {
     storage = "session";
     return storage;
@@ -246,6 +255,10 @@ export interface CredentialDeps {
   request?: (api: string, data: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>;
   restore?: () => Promise<Cred | null>;
   invalidate?: () => void;
+  /** expired 自愈例程（默认 recoverFromBrowser）：单测注入假实现，绝不在测试里启动浏览器。 */
+  recovery?: () => Promise<Cred | null>;
+  /** 时钟注入（冷却期判定）；默认 Date.now()。 */
+  now?: () => number;
 }
 
 /** 上层唯一取数入口：按已登录的通道打网关；无凭证 throw GatewayError("NO_CREDENTIAL")。 */
@@ -269,16 +282,81 @@ export async function consoleRequest(api: string, data: Record<string, unknown>,
 
 // ───────────────────────── 状态机（r3 Δ6） ─────────────────────────
 
-/** 只看有无，不返回秘密：内存 → DPAPI 落盘 → bl 旁路；expired 是粘滞态（只有重新授权能解除）。 */
+/** 只看有无，不返回秘密：内存 → DPAPI 落盘 → bl 旁路；expired 先试一次静默自愈，冷却期内保持粘滞。 */
 export async function probeCredential(deps: CredentialDeps = {}): Promise<CredentialState> {
   if (cred) {
     state = "authorized";
     return state;
   }
-  if (state === "expired") return state; // 401 后不再每 60s 复读死 Cookie（每次都要起一次 PowerShell）
+  if (state === "expired") return recoverExpired(deps);
   cred = (await (deps.restore ?? restoreFromDisk)()) ?? readBlToken();
   state = cred ? "authorized" : "none";
   return state;
+}
+
+/**
+ * expired 自愈：Cookie 掉线通常是服务端会话过期，而插件自有 profile / 浏览器里的登录态往往还活着
+ * （Cookie 有几天 TTL，浏览器自己会续期，插件只用不访）。所以先静默重读一次浏览器 Cookie，
+ * 成功则用户无感；失败记冷却时间戳（默认 6 小时内不再试），避免每次探针都起 PowerShell / spawn 浏览器。
+ */
+async function recoverExpired(deps: CredentialDeps): Promise<CredentialState> {
+  const now = deps.now?.() ?? Date.now();
+  if (lastRecoveryAttempt !== null && now - lastRecoveryAttempt < RECOVERY_COOLDOWN_MS) return state;
+  lastRecoveryAttempt = now;
+  const recovered = await (deps.recovery ?? recoverFromBrowser)().catch(() => null);
+  if (!recovered) {
+    lastRecoveryOk = false;
+    return state; // 仍是 expired：不抛错、不覆盖既有错误文案
+  }
+  cred = recovered;
+  state = "authorized";
+  lastRecoveryOk = true;
+  await persist(); // persist() 内会清掉冷却与失败标记（见 credentialRecoveryInfo）
+  return state;
+}
+
+/** 上次自动恢复的可观测信息（不含任何秘密）：GUI 用它显示「自动恢复失败 · 请重新授权」。 */
+export function credentialRecoveryInfo(): { attemptedAt: number | null; ok: boolean | null } {
+  return { attemptedAt: lastRecoveryAttempt, ok: lastRecoveryOk };
+}
+
+/**
+ * 浏览器静默恢复：firefox-sqlite（只读文件）优先，其次 cdp-own-profile（只起插件自有 profile）。
+ * 绝不碰真实 profile；整体 20s 超时，任何一步失败都静默返回 null（不重试、不弹窗）。
+ */
+async function recoverFromBrowser(): Promise<Cred | null> {
+  const signal = AbortSignal.timeout(RECOVERY_TIMEOUT_MS);
+  try {
+    const { browsers, adapters } = await detect(true);
+    if (adapters.includes("firefox-sqlite")) {
+      for (const browser of browsers.filter((b) => b.family === "firefox")) {
+        const jar = await readFirefoxCookies(browser);
+        if (!jar) continue;
+        const c: Cred = { kind: "cookie", jar, source: "firefox" };
+        if ((await probeWith(c, signal)).ok) return c;
+      }
+    }
+    if (adapters.includes("cdp-own-profile")) {
+      for (const browser of browsers.filter((b) => b.family === "chromium")) {
+        let handle: ChromiumHandle | null = null;
+        try {
+          handle = await launchChromium(browser, signal);
+          const jar = await readChromiumCookies(handle.port, signal);
+          if (!jar) continue;
+          const ua = await chromiumUserAgent(handle.port);
+          const c: Cred = { kind: "cookie", jar, source: "browser-session", ...(ua ? { ua } : {}) };
+          if ((await probeWith(c, signal)).ok) return c;
+        } catch {
+          if (signal.aborted) return null; // 总超时已到：不再试下一条
+        } finally {
+          await closeChromium(handle); // 只关自己 spawn 的实例
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 /** 当前通道来源（cache 由调用方自己标）。 */
@@ -290,6 +368,8 @@ export async function forgetCredential(): Promise<void> {
   cred = null;
   state = "none";
   storage = "none";
+  lastRecoveryAttempt = null;
+  lastRecoveryOk = null;
   // 新根 + 迁移遗漏的旧根都清；除此之外本模块不删任何文件
   for (const file of [credentialFilePath(), legacyCredentialFilePath()]) {
     try {

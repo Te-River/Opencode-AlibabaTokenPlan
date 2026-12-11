@@ -487,6 +487,24 @@ function DiscountSection(props: { ctx: Context; store: QuotaStore }): JSX.Elemen
   );
 }
 
+/** A 正在落地的自动恢复状态：DTO 未声明前按缺失处理（不显示）。 */
+function recoveryFailed(auth: QuotaPanelData["auth"] | undefined): boolean {
+  const recovery = (auth as { recovery?: { attemptedAt?: number | null; ok?: boolean | null } } | undefined)
+    ?.recovery;
+  return recovery?.ok === false && recovery.attemptedAt !== null && recovery.attemptedAt !== undefined;
+}
+
+/** 自动恢复失败提示：已授权 / 未授权卡片共用（ok=true/null/缺失均不显示）。 */
+function RecoveryHint(props: { auth: QuotaPanelData["auth"] | undefined }): JSX.Element {
+  return (
+    <Show when={recoveryFailed(props.auth)}>
+      <div style={{ "font-size": "11px", color: PALETTE.warning, "margin-top": "6px" }}>
+        自动恢复失败 · 请重新授权
+      </div>
+    </Show>
+  );
+}
+
 export function AuthorizationPanel(props: { store: QuotaStore; heading?: boolean }): JSX.Element {
   const [showAdapters, setShowAdapters] = createSignal(false);
   const [showCookie, setShowCookie] = createSignal(false);
@@ -562,6 +580,7 @@ export function AuthorizationPanel(props: { store: QuotaStore; heading?: boolean
           <div style={{ ...ELLIPSIS, "font-size": "12px", opacity: 0.75 }}>
             已授权 · {auth()?.source ?? "—"} · {storageText(auth()!.storage)}
           </div>
+          <RecoveryHint auth={auth()} />
           <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap", "margin-top": "8px" }}>
             <button type="button" style={BTN_PRIMARY} onClick={() => void onReauthorize()} disabled={props.store.busy()}>
               {props.store.busy() ? "处理中…" : "重新授权"}
@@ -581,6 +600,7 @@ export function AuthorizationPanel(props: { store: QuotaStore; heading?: boolean
           <div style={{ "font-size": "12px", opacity: 0.6, "margin-top": "4px", "line-height": "1.45" }}>
             授权后读取百炼 Token Plan 额度与折扣；凭证只保存在本机，不回显。
           </div>
+          <RecoveryHint auth={auth()} />
           <div style={{ display: "flex", "align-items": "center", gap: "8px", "flex-wrap": "wrap", "margin-top": "8px" }}>
             <button type="button" style={BTN_PRIMARY} onClick={onAuthorize} disabled={props.store.busy()}>
               {props.store.busy() ? "授权中…" : "授权"}

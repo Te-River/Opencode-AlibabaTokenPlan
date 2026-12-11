@@ -12,7 +12,7 @@ import { buildMergedStatus, type TokenPlanStatus } from "../core/status-model";
 import { readQuotaCache, writeQuotaCache } from "../core/quota-cache";
 import { fetchUsageSeries, type UsageSeries } from "../core/usage-series";
 import { alignToGeneration, generationSample, periodUsage, readUsageHistory, recordUsageSample } from "../core/usage-history";
-import { credentialSource, credentialStorage, probeCredential, type CredentialState } from "../core/quota/credentials";
+import { credentialSource, credentialStorage, credentialRecoveryInfo, probeCredential, type CredentialState } from "../core/quota/credentials";
 import type { QuotaSnapshot } from "../core/quota/types";
 import type { QuotaOffer, QuotaPanelData, QuotaUsage } from "../shared/rpc";
 
@@ -112,6 +112,7 @@ async function refreshPanel(deps: PanelDeps): Promise<QuotaPanelData> {
     state: credentialState,
     source: credentialSource(),
     storage: credentialStorage(),
+    recovery: credentialRecoveryInfo(), // 本模块没试过自愈时就是 {null,null}
   };
   return toPanelData(merged, auth, fromCache);
 }
@@ -208,7 +209,7 @@ function fallbackPanel(): QuotaPanelData {
     version: __ATP_VERSION__,
     fetchedAt: quota.fetchedAt,
     fromCache: false,
-    auth: { state: "none", source: null, storage: "none" },
+    auth: { state: "none", source: null, storage: "none", recovery: { attemptedAt: null, ok: null } },
     quota,
     usage: { resetTime: null, resetAtMs: null },
     offers: [],
