@@ -5,7 +5,6 @@ import type { Rpc } from "@opencode/plugin";
 import type { CredentialState, CredentialStorage } from "../core/quota/credentials";
 export type { CredentialState, CredentialStorage };
 import type { AdapterId, BrowserFamily, BrowserId, QuotaErrorKind, QuotaSnapshot, QuotaSource } from "../core/quota/types";
-import { PLUGIN_ID } from "./id";
 
 /** 折扣行：OfferRule 按 models 展开成每模型一行（GUI 直接渲染，不需要懂 core 形状）。 */
 export interface QuotaOffer {
@@ -18,7 +17,7 @@ export interface QuotaOffer {
   links: string[];
 }
 
-/** GUI 侧对折扣行的命名（与 src/gui/contract.ts 的临时契约一致）。 */
+/** GUI 侧对折扣行的命名（gui/dashboard.js 直接按此形状渲染）。 */
 export type QuotaPanelOffer = QuotaOffer;
 
 export interface QuotaUsage {
@@ -125,9 +124,12 @@ const output = { type: "object" };
 /**
  * Definition 只是协议身份：server 与 GUI 各自打包一份同 id/schema 的普通对象即可，
  * host 按 id 解析，不依赖对象同一性。故这里不需要 Rpc.define 的运行时实现。
+ * RPC id 必须是不含 `/` 的单路径段：Desktop 2.6.0 的 `Server.RpcAsync` 按
+ * `/api/rpc/{rpcId}/{method}` 取段（含 `/` 会被拒：invalid rpcId or method segment），
+ * 故这里独立于 server 插件 id（PLUGIN_ID）使用 `alibabatokenplan.quota`。
  */
 export const QuotaRpc = {
-  id: `${PLUGIN_ID}.quota`,
+  id: "alibabatokenplan.quota",
   methods: {
     status: { input: object({ force: { type: "boolean" } }), output },
     detect: { input: object({}), output },

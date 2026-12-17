@@ -1,39 +1,41 @@
 # @te-river/opencode-alibabatokenplan
 
 OpenCode 插件：把阿里云百炼 Token Plan 的**个人套餐额度**与**优惠窗口雷达**放进同一个面板。
-TUI 在侧栏与页脚各有一行摘要；Desktop 2.4.5+ 提供侧栏 `Token Plan` 标签、命令面板入口与
-**Settings > Extensions** 设置页。凭证只存在于 core 内部，界面上永远不出现 token / cookie。
+TUI 在侧栏与页脚各有一行摘要；Desktop 2.6.0+ 提供侧栏 `Token Plan` 标签、命令面板入口、
+**Settings > Extensions** 设置页与授权 dialog。凭证只存在于 core 内部，界面上永远不出现 token / cookie。
 
 ## 安装
 
 本包有三个入口：`.`（server，Desktop 用）、`./tui`（TUI）与 `./gui-experimental`
-（Desktop GUI，Vite 预构建 CJS）。Desktop 与 TUI 的注册位置不同，两个都写可以共存：
+（Desktop GUI，指向 `gui/plugin.toml` 的 Psychoscript 插件，零构建）。Desktop 与 TUI 的注册位置不同，两个都写可以共存：
 
 | 场景 | 配置文件 | 注册键 |
 |---|---|---|
-| Desktop 2.4.5+（侧栏面板 + 设置页） | `~/.config/opencode/opencode.jsonc` | `plugins` |
+| Desktop 2.6.0+（侧栏面板 + 设置页 + dialog） | `~/.config/opencode/opencode.jsonc` | `plugins` |
 | TUI（侧栏 / `/tokenplan`） | `~/.config/opencode/cli.json` | `plugins` |
 
 ```jsonc
 // ~/.config/opencode/opencode.jsonc —— Desktop（server + GUI）
 {
-  "plugins": ["@te-river/opencode-alibabatokenplan@0.3.0"]
+  "plugins": ["@te-river/opencode-alibabatokenplan@0.3.8"]
 }
 ```
 
 ```jsonc
 // ~/.config/opencode/cli.json —— TUI
 {
-  "plugins": ["@te-river/opencode-alibabatokenplan@0.3.0"]
+  "plugins": ["@te-river/opencode-alibabatokenplan@0.3.8"]
 }
 ```
 
 安装后**完全退出并重启对应宿主**（Desktop / TUI；只开新会话不会重载插件）。
 
-Desktop 验证：**Settings > Extensions** 里出现 **Token Plan**（显示版本与授权状态）→ 侧栏出现
+Desktop 验证：首次加载 GUI 时 Desktop 会请求批准 `server-write` capability（RPC 调用需要），允许后
+**Settings > Extensions** 里出现 **Token Plan**（显示版本与授权状态）→ 侧栏出现
 **Token Plan** 标签，或命令面板搜索「打开 Token Plan」→ 按「授权」→ 选中一个可用浏览器完成登录。
+命令面板「Token Plan 授权」或 `mod+shift+t` 会弹出授权 dialog。
 
-TUI 验证：`/tokenplan` 标题显示 `Token Plan 额度与优惠 · v0.3.0`，侧栏出现额度条与模型折扣；
+TUI 验证：`/tokenplan` 标题显示 `Token Plan 额度与优惠 · v0.3.8`，侧栏出现额度条与模型折扣；
 首次运行侧栏显示 `额度 未授权 · …`，打开 `/tokenplan` → 按 `a` → 选中一个可用浏览器登录一次。
 
 ## 界面
@@ -70,25 +72,30 @@ Cookie 串（单行，至少两个 `name=value` 对）粘进对话框，校验�
 系统加密不可用时就只留在内存里，登录成功后会提示「仅本次会话（重启后需重新授权）」。
 任何情况下凭证都不会出现在界面文字、toast、日志或 `quota-cache.json` 里。面板里按 `d` 退出登录（清除凭证）。
 
-## Desktop（实验性）
+## Desktop（2.6.0+ Psychoscript GUI）
 
-要求：**OpenCode Desktop 2.4.5+**。
+要求：**OpenCode Desktop 2.6.0+**（旧版 2.4.5/2.5 的 Solid/Vite GUI 入口已不再被 2.6.0 加载）。
 
-- 入口：包导出 `./gui-experimental` → `dist/gui-experimental.cjs`，由 Vite + `@opencode/plugin/gui/vite`
-  预构建；窗口运行时不加载任何 Node / Electron 模块。
-- 数据：窗口只调 server 插件的 `ctx.client.rpc(QuotaRpc)`（id `@te-river/opencode-alibabatokenplan.quota`），
-  不接触 Cookie / 凭证 / 浏览器路径；网络与凭证操作都在 server 进程完成。
-- 三个注册：侧栏 `Token Plan` 面板、命令面板「打开 Token Plan」、Settings 页面 `tokenplan`。
-- 刷新：首帧立即拉一次 `status`，之后每 60 秒；授权期间每 1 秒轮询 `loginState`，可随时取消。
-- 授权：设置页列出 `detect()` 实测到的适配器（启动浏览器登录 / Firefox 会话 / 粘贴 Cookie）；
+- 入口：包导出 `./gui-experimental` → `gui/plugin.toml`，由 `gui/init.js`（CommonJS，零构建）在 Psychoscript
+  运行时加载；窗口侧不加载任何 Node / Electron 模块，只 `require("@opencode/plugin")` / `require("@opencode/ui")`
+  与 `gui/` 内的相对模块。清单声明 `capabilities = ["server-write"]`，首次加载需在 Desktop 里批准。
+- 数据：窗口只调 server 插件的 `Server.RpcAsync`（RPC id `alibabatokenplan.quota`，不含 `/`
+  以便 Desktop 按单路径段路由；方法见 `src/shared/rpc.ts`），不接触 Cookie / 凭证 / 浏览器路径；网络与凭证操作都在 server 进程完成。
+- 注册：侧栏 `Token Plan` 面板（宽 340）、Settings 页面 `tokenplan`、命令面板「打开 Token Plan」与
+  「Token Plan 授权」（`mod+shift+t`，弹出授权 dialog）。
+- 刷新：首帧立即拉一次 `status`，之后每 60 秒强制刷新；授权期间每 1 秒轮询 `loginState`，可随时取消。
+- 授权：列出 `detect()` 实测到的适配器（启动浏览器登录 / Firefox 会话 / 粘贴 Cookie）；
   成功后显示凭证存放方式（DPAPI 加密保存 / 仅本次会话）。
 - 失败可见：server 不可达时页面显示「Server 未连接」与重试按钮，授权失败逐条显示原因，不静默。
 
-## 从 0.2.x 升级到 0.3.0
+## 从 0.2.x 升级到 0.3.0 / 0.3.8
 
 0.3.0 为 Desktop GUI 重新拆出入口：`.` 是 server（`dist/server.js`），`./tui` 是 TUI，
 `./gui-experimental` 是 GUI。**TUI 用户无需改动** `cli.json`；要用 Desktop，把同一个包加进
 `opencode.jsonc` 的 `plugins[]` 并完全重启 Desktop。
+
+0.3.8 起 `./gui-experimental` 改为指向 `gui/plugin.toml`（OpenCode 2.6.0 Psychoscript 格式），
+旧的 `dist/gui-experimental.cjs` 预构建产物已移除；请把 Desktop 升到 2.6.0+ 并安装 0.3.8+。
 
 ## 从 0.1.x 迁移
 
@@ -134,16 +141,16 @@ Cookie 串（单行，至少两个 `name=value` 对）粘进对话框，校验�
 
 ```bash
 npm install
-npm run build      # esbuild: dist/tui.js + dist/server.js → Vite: dist/gui-experimental.cjs
+npm run build      # esbuild: dist/tui.js + dist/server.js + dist/core.mjs，并校验 gui/plugin.toml + gui/init.js
 npm run typecheck  # tsc --noEmit
-npm test           # core 单测
-npm run smoke      # 加载形状：default 必须是 { id, setup }
+npm test           # core 单测 + GUI 逻辑测试（153 条）
+npm run smoke      # TUI 加载形状 + gui 加载/注册/首帧渲染
 ```
 
 `dist/tui.js` 是纯 ESM，`default` 导出 `{ id, setup }`（v2 TUI 加载器唯一的接受形状），
 JSX 在构建期编译成 `@opentui/solid` 的 `_$` 助手，运行期不装 JSX 编译器。
-`dist/gui-experimental.cjs` 是 Desktop 的 GUI 单文件 CJS：Solid JSX 在构建期编译，窗口只 require
-宿主提供的 `solid-js` / `@opencode/plugin/gui`，任何 `node:*` 或 core 运行时进入 bundle 都视为构建失败。
+`gui/` 是 Desktop 2.6.0 的 Psychoscript GUI（`plugin.toml` + CommonJS `init.js` + 辅助 `*.js`）：
+零构建、直接交付源码；只允许 require `@opencode/plugin`、`@opencode/ui` 与相对 `./` 模块。
 
 发布：`npm run publish:check`（build + test + smoke + `npm pack --dry-run`）→ `npm publish`。
 

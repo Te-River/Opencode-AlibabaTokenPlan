@@ -1,6 +1,6 @@
 {
   "name": "@te-river/opencode-alibabatokenplan",
-  "version": "0.3.6",
+  "version": "0.3.8",
   "description": "OpenCode v2 plugin: Aliyun Bailian Token Plan quota, usage and discount windows for TUI and Desktop.",
   "type": "module",
   "exports": {
@@ -13,7 +13,7 @@
       "default": "./dist/tui.js"
     },
     "./gui-experimental": {
-      "default": "./dist/gui-experimental.cjs"
+      "default": "./gui/plugin.toml"
     }
   },
   "files": [
@@ -21,7 +21,7 @@
     "dist/server.d.ts",
     "dist/tui.js",
     "dist/tui.d.ts",
-    "dist/gui-experimental.cjs",
+    "gui",
     "README.md",
     "CHANGELOG.md",
     "AGENT_INSTALL.md",
@@ -66,17 +66,14 @@
   "devDependencies": {
     "@babel/core": "^7.28.0",
     "@babel/preset-typescript": "^7.27.1",
-    "@opencode/plugin": "2.4.5",
+    "@opencode/plugin": "2.6.0",
     "@types/node": "^22.0.0",
     "babel-preset-solid": "^1.9.12",
-    "electron": "^45.0.0",
     "esbuild": "^0.24.0",
-    "typescript": "^5.7.0",
-    "vite": "^7.0.0",
-    "vite-plugin-solid": "^2.11.0"
+    "typescript": "^5.7.0"
   },
   "peerDependencies": {
-    "@opencode/plugin": ">=2.0.16 <3"
+    "@opencode/plugin": ">=2.6.0 <3"
   },
   "peerDependenciesMeta": {
     "@opencode/plugin": {

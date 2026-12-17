@@ -7,33 +7,35 @@
 ## 提示词正文（复制给 agent）
 
 你是负责在本机安装 OpenCode 插件 `@te-river/opencode-alibabatokenplan` 的 AI agent。目标是让用户在
-OpenCode **V2 TUI** 与 **OpenCode Desktop 2.4.5+** 里看到额度与优惠面板，并且不破坏其它插件配置。
+OpenCode **V2 TUI** 与 **OpenCode Desktop 2.6.0+** 里看到额度与优惠面板，并且不破坏其它插件配置。
 
 ### 环境前提
 
-- Windows；OpenCode 2.x（TUI）与/或 OpenCode Desktop 2.4.5+
+- Windows；OpenCode 2.x（TUI）与/或 OpenCode Desktop 2.6.0+
 - 配置目录：`C:\Users\<用户>\.config\opencode\`
 - 插件缓存：`C:\Users\<用户>\.cache\opencode\npm\@te-river\`
 
-### 包入口（0.3.0 起）
+### 包入口（0.3.8 起）
 
 | 入口 | 产物 | 用途 |
 |---|---|---|
 | `.` | `dist/server.js` | Desktop 的 server 插件（额度 / 授权 RPC） |
 | `./tui` | `dist/tui.js` | TUI（侧栏 / `/tokenplan`） |
-| `./gui-experimental` | `dist/gui-experimental.cjs` | Desktop GUI，**Vite 预构建的 CJS**；窗口运行时不加载 Node |
+| `./gui-experimental` | `gui/plugin.toml`（+ `gui/init.js`、`gui/*.js`） | Desktop 2.6.0 GUI，**Psychoscript 插件，零构建 CommonJS**；窗口运行时不加载 Node |
 
-`./gui-experimental` 必须是发布包里预构建好的单文件 CJS；缺失或不是 CJS 说明发布产物不完整，
-不要让用户用源码目录长期运行。
+`./gui-experimental` 必须指向发布包里的 `gui/plugin.toml`（仓库内 `gui/` 直接交付，无构建步骤）；
+旧的 `dist/gui-experimental.cjs` 已移除。`plugin.toml` 声明 `capabilities = ["server-write"]`，
+Desktop 2.6.0 首次加载时会请求用户批准。
 
 ### 硬规则（违反会导致插件不显示或被标 failed）
 
 1. **Desktop 注册在 `opencode.jsonc` 的 `plugins[]`；TUI 注册在 `cli.json` 的 `plugins[]`**。两个文件都写是正常配置，不是故障。
-2. 三个入口不要互换：Desktop 依赖 `.`（server）与 `./gui-experimental`（GUI），TUI 依赖 `./tui`。
+2. 三个入口不要互换：Desktop 依赖 `.`（server）与 `./gui-experimental`（GUI，`gui/plugin.toml`），TUI 依赖 `./tui`。
 3. `tui.json` 的 `plugin[]` **不是 V2 的注册点**，不要依赖它（留空即可）。
-4. 优先安装**钉住版本**（如 `@0.3.0`）而不是 `@latest`：registry 的 `latest` 元数据经常滞后。
+4. 优先安装**钉住版本**（如 `@0.3.8`）而不是 `@latest`：registry 的 `latest` 元数据经常滞后。
 5. 安装后必须让用户**完全退出对应宿主再重开**；Desktop 只关窗口不算退出，TUI 只开新会话不会重载。
-6. 不要删除或迁移 `%LOCALAPPDATA%\alibabatokenplan\`（凭证、本地用量历史、浏览器 profile 都在这里）。
+6. Desktop 2.6.0 首次加载 GUI 会请求批准 `server-write` capability（`gui/plugin.toml` 声明，RPC 必需）；让用户选择允许，拒绝后面板/设置页/dialog 不出现。
+7. 不要删除或迁移 `%LOCALAPPDATA%\alibabatokenplan\`（凭证、本地用量历史、浏览器 profile 都在这里）。
 
 ### 安装步骤
 
@@ -43,38 +45,40 @@ OpenCode **V2 TUI** 与 **OpenCode Desktop 2.4.5+** 里看到额度与优惠面�
    Copy-Item "$cfg\cli.json" "$cfg\cli.json.bak-$stamp" -Force
    Copy-Item "$cfg\opencode.jsonc" "$cfg\opencode.jsonc.bak-$stamp" -Force
    ```
-2. 联网安装钉版（示例版本 `0.3.0`，以实际发布为准）：
+2. 联网安装钉版（示例版本 `0.3.8`，以实际发布为准）：
    ```powershell
-   opencode plugin add "@te-river/opencode-alibabatokenplan@0.3.0"
+   opencode plugin add "@te-river/opencode-alibabatokenplan@0.3.8"
    ```
    - 若报 404 / tarball Not found：registry 还在传播，等 2–5 分钟后重试；不要改用本地目录长期运行。
 3. **按宿主注册**（`plugin add` 可能只写一处，按下面补齐）：
-   - Desktop：`opencode.jsonc` 的 `plugins[]` 含 `@te-river/opencode-alibabatokenplan@0.3.0`：
+   - Desktop 2.6.0+：`opencode.jsonc` 的 `plugins[]` 含 `@te-river/opencode-alibabatokenplan@0.3.8`：
      ```jsonc
-     { "plugins": ["@te-river/opencode-alibabatokenplan@0.3.0"] }
+     { "plugins": ["@te-river/opencode-alibabatokenplan@0.3.8"] }
      ```
    - TUI：`cli.json` 的 `plugins[]` 含同一钉版；`tui.json` 的 `plugin[]` 留空。
    - 两个都写是允许的。**0.3.0 起 `opencode.jsonc` 条目是 Desktop 的必要配置，不要按 0.2.x 的旧规则删除。**
 4. 验证安装产物：
    ```powershell
-   Get-ChildItem "$env:USERPROFILE\.cache\opencode\npm\@te-river\opencode-alibabatokenplan@0.3.0" -Directory
-   opencode plugin list   # 应出现 @te-river/opencode-alibabatokenplan@0.3.0
+   $pkg = "$env:USERPROFILE\.cache\opencode\npm\@te-river\opencode-alibabatokenplan@0.3.8"
+   Get-ChildItem "$pkg\gui","$pkg\dist" -ErrorAction SilentlyContinue
+   opencode plugin list   # 应出现 @te-river/opencode-alibabatokenplan@0.3.8
    ```
-   发布包内应同时存在 `dist/server.js`、`dist/tui.js`、`dist/gui-experimental.cjs`。
+   发布包内应同时存在 `gui/plugin.toml`、`gui/init.js`、`dist/server.js`、`dist/tui.js`（不再有 `dist/gui-experimental.cjs`）。
 
 ### 让用户做的验收（agent 无法替代）
 
-**Desktop：** 让用户**完全退出 Desktop 并重新打开**，然后检查：
+**Desktop：** 让用户**完全退出 Desktop 2.6.0+ 并重新打开**，然后检查：
 
-1. **Settings > Extensions** 里出现 **Token Plan**（显示版本 `v0.3.0` 与授权状态）。
-2. 侧栏出现 **Token Plan** 标签，或命令面板搜索「打开 Token Plan」能打开。
-3. 三条用量可见：月额度（未用白实心 / 已用灰虚 / 百分比按用量变色）、近 7 天（周期段黄）、近 5 小时（周期段青），以及模型折扣（qwen 优先）。
-4. 首次使用在设置页按「授权」→ 选浏览器登录，或用「粘贴控制台 Cookie」（不回显）。
+1. 首次加载 GUI 时批准 `server-write` capability。
+2. **Settings > Extensions** 里出现 **Token Plan**（显示版本 `v0.3.8` 与授权状态）。
+3. 侧栏出现 **Token Plan** 标签，或命令面板搜索「打开 Token Plan」能打开；命令面板「Token Plan 授权」（或 `mod+shift+t`）弹出授权 dialog，底部「关闭」按钮可关闭。
+4. 三条用量可见：月额度（未用 `█` / 已用 `░` 字符条、百分比按用量变色）、近 7 天（周期段 `▒` 黄）、近 5 小时（周期段 `▒` 青），以及模型折扣（官方顺序、窗口倒计时、现价/原价折扣、来源链接）。
+5. 首次使用在设置页按「授权」→ 选浏览器登录，或用「粘贴控制台 Cookie」（不回显）。
 
 **TUI：** 让用户**完全退出 OpenCode TUI 并重新打开**，然后检查：
 
 1. `/plugins`：**TUI 段**出现该插件。
-2. `/tokenplan`：标题含版本号（例：`Token Plan 额度与优惠 · v0.3.0`）。
+2. `/tokenplan`：标题含版本号（例：`Token Plan 额度与优惠 · v0.3.8`）。
 3. 侧栏顺序与内容：
    ```
    月额度 · <N>d<N>h 后重置
@@ -99,9 +103,10 @@ OpenCode **V2 TUI** 与 **OpenCode Desktop 2.4.5+** 里看到额度与优惠面�
 | 现象 | 原因 | 处理 |
 |---|---|---|
 | Settings > Extensions 里没有 Token Plan | `opencode.jsonc` 未注册，或 Desktop 未完全重启 | 补 `plugins[]` 条目，完全退出 Desktop 后重开 |
-| 侧栏/命令没有 Token Plan，但设置页有 | `dist/gui-experimental.cjs` 缺失或宿主 < 2.4.5 | 重新安装 0.3.0+；确认 Desktop 版本 |
-| `/api/plugin` 里该插件 failed | 装的仍是 0.2.x（根导出是 TUI，会被 server 标 failed） | 升级到 0.3.0+ |
+| 面板/设置页/dialog 都不出现，日志有 GUI 被忽略的 warning | Desktop < 2.6.0，或装的包 < 0.3.8（旧 CJS GUI） | 升级 Desktop 2.6.0+ 并安装 0.3.8+ |
+| 面板/设置页没有，但 server 正常 | 首次加载时用户拒绝了 `server-write` capability | 在 Desktop 插件设置里重新允许（或卸载重装后批准），重启 Desktop |
 | 面板显示「Server 未连接」 | server 插件未加载 | 检查 opencode.jsonc 条目与 server 段状态，重启 Desktop |
+| `/api/plugin` 里该插件 failed | 装的仍是 0.2.x（根导出是 TUI，会被 server 标 failed） | 升级到 0.3.0+ |
 
 **仅 TUI（旧 TUI-only 故障表，0.2.x 及更早适用）：**
 
@@ -119,17 +124,18 @@ OpenCode **V2 TUI** 与 **OpenCode Desktop 2.4.5+** 里看到额度与优惠面�
 cd D:\Github\Opencode-AlibabaTokenPlan
 npm install
 npm run typecheck
-npm test          # node scripts/test.mjs
-npm run build     # esbuild: dist/tui.js + dist/server.js -> Vite: dist/gui-experimental.cjs
-npm run smoke     # 加载形状：TUI default = { id, setup }
+npm test          # node scripts/test.mjs（153 条）
+npm run build     # esbuild: dist/tui.js + dist/server.js + dist/core.mjs；校验 gui/plugin.toml + gui/init.js
+npm run smoke     # TUI 加载形状 + gui 加载/注册/首帧渲染
 ```
 
-发布前必须四项全绿：`typecheck` / `test` / `build` / `smoke`。发布用 `npm publish`，随后用
-`opencode plugin add @…@<新版本>` 安装。
+发布前必须四项全绿：`typecheck` / `test` / `build` / `smoke`。`gui/plugin.toml` 的 version 需与
+`package.json` 一致（构建时校验）。发布用 `npm publish`，随后用 `opencode plugin add @…@<新版本>` 安装。
 
 ---
 
 ## 备注
 
 - 本文件覆盖双宿主：Desktop 只读 `opencode.jsonc`，TUI 读 `cli.json`；0.2.x 的「TUI-only」规则已作废。
+- 0.3.8 起 Desktop GUI 需要 OpenCode Desktop 2.6.0+（Psychoscript 插件：`./gui-experimental` → `gui/plugin.toml`）。
 - 若 OpenCode 后续版本改变插件注册方式，以官方文档 `opencode.ai/docs/plugins` 为准。

@@ -3,6 +3,23 @@
 All notable changes to this project will be documented in this file.
 格式参照 https://keepachangelog.com/zh-CN/1.1.0/
 
+## [0.3.8] - 2026-12-17
+
+### Changed
+- Desktop GUI 迁移到 OpenCode 2.6.0 的 Psychoscript 插件运行时：`./gui-experimental` 改为指向 `gui/plugin.toml`，由 `gui/init.js`（CommonJS，零构建）注册侧栏 `Token Plan` 面板、Settings 页 `tokenplan`、命令「打开 Token Plan」/「Token Plan 授权」（`mod+shift+t`）与授权 dialog
+- GUI 通过 `Server.RpcAsync` 调 server RPC（id `alibabatokenplan.quota`，方法见 `src/shared/rpc.ts`）；`gui/plugin.toml` 声明 `capabilities = ["server-write"]`，Desktop 首次加载需用户批准
+- 面板/设置页/dialog 功能保持不变：月额度、近 7 天 / 近 5 小时用量（`█`/`▒`/`░` 字符条与分档着色）、模型折扣（官方顺序、窗口倒计时、现价/原价折扣、来源链接）、授权状态与恢复提示、浏览器适配器登录 / 粘贴 Cookie / 退出登录
+- 要求 OpenCode Desktop **2.6.0+**：`@opencode/plugin` 升到 `2.6.0`，peerDependencies 调整为 `>=2.6.0 <3`
+- `scripts/build.mjs` 去掉 Vite 步骤，改为校验 `gui/plugin.toml` + `gui/init.js`（并与 `package.json` 版本一致）、`dist/tui.js`、`dist/server.js`；`scripts/smoke.mjs` 增加 GUI 加载/注册/首帧渲染冒烟
+
+### Fixed
+- RPC id 由 `@te-river/opencode-alibabatokenplan.quota` 改为不含 `/` 的 `alibabatokenplan.quota`（Desktop 2.6.0 的 `Server.RpcAsync` 按 `/api/rpc/{rpcId}/{method}` 单路径段取段，含 `/` 会报 `invalid rpcId or method segment`）；server 插件 id 仍为 `@te-river/opencode-alibabatokenplan`
+- GUI 授权流程边界修正：凭证清除返回 `ok:false` 时不再误报「已退出登录」；优惠窗口倒计时精确到秒；`busy` 时空白 Cookie 不再覆盖 `authError`；`disposed` 后 `cancelLogin` 不再发 RPC
+
+### Removed
+- 移除旧 SolidJS/Vite GUI 源码与配置：`src/gui/**`、`vite.config.ts`、`dist/gui-experimental.cjs`
+- 移除不再使用的 devDependencies：`electron`、`vite`、`vite-plugin-solid`
+
 ## [0.2.14] - 2026-11-19
 
 ### Added

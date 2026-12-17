@@ -2087,3 +2087,1488 @@ test("detect()：无浏览器时只剩手动粘贴，且绝不抛", async () => 
   }
   await detectCredentialAdapters();
 });
+
+// ═════════════════ Desktop GUI（Psychoscript 零构建插件）：gui/format.js / store.js / init.js / 清单 ═════════════════
+
+const GUI_RPC_ID = "alibabatokenplan.quota";
+
+/** 以最小 CJS 求值器加载 gui/**（仓内 package.json 是 type:module，不能直接 require）。 */
+function loadGuiModule(entry, stubs = {}) {
+  const cache = new Map();
+  function load(file) {
+    const cached = cache.get(file);
+    if (cached) return cached.exports;
+    const record = { exports: {} };
+    cache.set(file, record);
+    const code = fs.readFileSync(file, "utf8");
+    const localRequire = (spec) => {
+      if (spec === "@opencode/plugin") return stubs.plugin;
+      if (spec === "@opencode/ui") return stubs.ui;
+      if (spec.startsWith("./")) {
+        const target = path.resolve(path.dirname(file), spec.endsWith(".js") ? spec : `${spec}.js`);
+        return load(target);
+      }
+      throw new Error(`GUI 不允许 require(${spec})`);
+    };
+    new Function("require", "module", "exports", code)(localRequire, record, record.exports);
+    return record.exports;
+  }
+  return load(path.resolve(entry));
+}
+
+const guiFormat = loadGuiModule("gui/format.js");
+const guiStore = loadGuiModule("gui/store.js");
+
+/** GUI 用例会替换 globalThis.task / Date.now，串行执行避免互相踩到。 */
+let guiQueue = Promise.resolve();
+function guiTest(name, fn) {
+  test(name, () => {
+    const run = guiQueue.then(fn);
+    guiQueue = run.catch(() => {});
+    return run;
+  });
+}
+
+function rpcOk(output) {
+  return { ok: true, status: 200, json: { output }, text: "" };
+}
+function rpcRaw(json) {
+  return { ok: true, status: 200, json, text: "" };
+}
+function rpcErr(json, status = 500) {
+  return { ok: false, status, json, text: "" };
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+/** 最小 task 调度器：spawn 立即执行回调（与宿主契约一致），wait 由用例手动推进。 */
+function makeGuiTask() {
+  const waits = [];
+  const handles = [];
+  const cancelled = [];
+  const task = {
+    spawn(callback, ...args) {
+      const handle = { cancelled: false, cancel() { this.cancelled = true; } };
+      handles.push(handle);
+      let out;
+      try {
+        out = callback(...args);
+      } catch (error) {
+        out = Promise.reject(error);
+      }
+      handle.done = Promise.resolve(out).catch(() => {});
+      return handle;
+    },
+    wait(seconds) {
+      let resolve;
+      const promise = new Promise((res) => { resolve = res; });
+      waits.push({ seconds, resolve });
+      return promise;
+    },
+    cancel(handle) {
+      if (handle) {
+        handle.cancelled = true;
+        cancelled.push(handle);
+      }
+    },
+  };
+  return {
+    task,
+    waits,
+    handles,
+    cancelled,
+    flush: async () => {
+      for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve));
+    },
+  };
+}
+
+async function advanceWait(harness, seconds) {
+  const index = harness.waits.findIndex((w) => w.seconds === seconds);
+  assert.ok(index >= 0, `没有 seconds=${seconds} 的 task.wait`);
+  const [entry] = harness.waits.splice(index, 1);
+  entry.resolve(entry.seconds);
+  await harness.flush();
+}
+
+function sampleGuiPanel() {
+  return {
+    version: "0.3.8",
+    fetchedAt: new Date(2026, 0, 2, 3, 4, 5).toISOString(),
+    fromCache: false,
+    auth: { state: "none", source: null, storage: "none", recovery: { attemptedAt: null, ok: null } },
+    quota: {
+      ok: true,
+      source: "browser-session",
+      plan: { status: "active" },
+      window: { usedPercent: 42.5, resetTime: null, resetAtMs: null },
+    },
+    usage: {
+      monthTokens: 1234,
+      weekTokens: 100,
+      fiveHourTokens: 10,
+      weekUsedPercent: 12.3,
+      fiveHourUsedPercent: 4.5,
+      resetTime: null,
+      resetAtMs: null,
+    },
+    offers: [
+      {
+        model: "qwen3.8-max",
+        label: "夜间四折",
+        factor: 0.4,
+        baseFactor: 0.5,
+        window: { start: "22:00", end: "08:00", tz: "Asia/Shanghai" },
+        note: "官方文档",
+        links: ["https://help.aliyun.com/x"],
+      },
+    ],
+    credits: { total: 45000, used: 12345, remaining: 32655, exact: false, usedCredits: 12345, totalCredits: 45000 },
+    monthCreditsExact: false,
+    weekConsumedCredits: 120,
+    fiveHourConsumedCredits: 20,
+    periodSource: "local",
+    notices: [],
+  };
+}
+
+function sampleGuiDetection() {
+  return { browsers: [], adapters: ["manual-paste"], preferred: "manual-paste" };
+}
+
+function defaultGuiOutput(method) {
+  if (method === "status") return sampleGuiPanel();
+  if (method === "detect") return sampleGuiDetection();
+  if (method === "loginState") return { active: false, done: true, ok: false, message: "stub" };
+  if (method === "submitCookie") return { ok: true, storage: "dpapi" };
+  return { ok: true };
+}
+
+function createGuiStore(rpc) {
+  const harness = makeGuiTask();
+  const previousTask = globalThis.task;
+  globalThis.task = harness.task;
+  const rpcCalls = [];
+  const toasts = [];
+  const fires = [];
+  let version = 0;
+  const server = {
+    RpcAsync: async (rpcId, method, input) => {
+      rpcCalls.push({ rpcId, method, input });
+      if (rpc) return rpc(rpcId, method, input, rpcCalls.length - 1);
+      return rpcOk(defaultGuiOutput(method));
+    },
+  };
+  const ctx = {
+    GetService: (name) => {
+      if (name === "Server") return server;
+      if (name === "Toast") {
+        return {
+          Show: (spec) => {
+            toasts.push(spec);
+            return { Dismiss() {}, Update() {} };
+          },
+        };
+      }
+      throw new Error(`unexpected service ${name}`);
+    },
+    CreateSignal: () => ({
+      Version: () => version,
+      Fire: () => { version += 1; fires.push(version); },
+      Connect: () => ({ Disconnect() {} }),
+      Once: () => ({ Disconnect() {} }),
+      Wait: () => new Promise(() => {}),
+    }),
+  };
+  const store = guiStore.createStore(ctx);
+  return {
+    store,
+    harness,
+    rpcCalls,
+    toasts,
+    fires,
+    version: () => version,
+    calls: (method) => rpcCalls.filter((call) => call.method === method),
+    cleanup() {
+      store.dispose();
+      globalThis.task = previousTask;
+    },
+  };
+}
+
+// ───────────── gui/format.js ─────────────
+
+guiTest("GUI format：usageBar 未用 █ / 已用 ░，固定宽度、夹取 0–100、非法值空串", () => {
+  const { usageBar } = guiFormat;
+  assert.equal(usageBar(0), "█".repeat(16));
+  assert.equal(usageBar(50), "█".repeat(8) + "░".repeat(8));
+  assert.equal(usageBar(100), "░".repeat(16));
+  assert.equal(usageBar(42.5, 16), "█".repeat(9) + "░".repeat(7));
+  assert.equal(usageBar(42.5, 10), "█".repeat(6) + "░".repeat(4));
+  assert.equal(usageBar(-10), "█".repeat(16));
+  assert.equal(usageBar(150), "░".repeat(16));
+  assert.equal(usageBar(50).length, 16);
+  for (const bad of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY]) assert.equal(usageBar(bad), "");
+});
+
+guiTest("GUI format：barSegments 按 █/▒/░ 分类并合并连续段（未知字符归 used）", () => {
+  const { barSegments } = guiFormat;
+  assert.deepEqual(barSegments("██▒▒░░░"), [
+    { kind: "unused", text: "██" },
+    { kind: "period", text: "▒▒" },
+    { kind: "used", text: "░░░" },
+  ]);
+  assert.deepEqual(barSegments("▒"), [{ kind: "period", text: "▒" }]);
+  assert.deepEqual(barSegments("░█▒"), [
+    { kind: "used", text: "░" },
+    { kind: "unused", text: "█" },
+    { kind: "period", text: "▒" },
+  ]);
+  assert.deepEqual(barSegments("?"), [{ kind: "used", text: "?" }]);
+  assert.deepEqual(barSegments(""), []);
+});
+
+guiTest("GUI format：segmentedBar 未用█→周期▒→已用░，总宽固定，周期>0 至少 1 格", () => {
+  const { segmentedBar } = guiFormat;
+  assert.equal(segmentedBar(50, 25, 16), "█".repeat(8) + "▒".repeat(4) + "░".repeat(4));
+  assert.equal(segmentedBar(100, 25, 16), "▒".repeat(4) + "░".repeat(12));
+  assert.equal(segmentedBar(50, 0, 16), "█".repeat(8) + "░".repeat(8));
+  assert.equal(segmentedBar(50, 1, 16), "█".repeat(8) + "▒" + "░".repeat(7));
+  assert.equal(segmentedBar(50, 90, 16), "█".repeat(8) + "▒".repeat(8));
+  assert.equal(segmentedBar(0, 10, 16), "█".repeat(16));
+  assert.equal(segmentedBar(100, 100, 16), "▒".repeat(16));
+  assert.equal(segmentedBar(50, null, 16), "█".repeat(8) + "░".repeat(8));
+  assert.equal(segmentedBar(50, Number.NaN, 16), "█".repeat(8) + "░".repeat(8));
+  assert.equal(segmentedBar(50, 25, 16).length, 16);
+  for (const bad of [null, undefined, Number.NaN]) assert.equal(segmentedBar(bad, 25, 16), "");
+});
+
+guiTest("GUI format：percent / remainingOf 一位小数与非法值兜底", () => {
+  const { percent, remainingOf } = guiFormat;
+  assert.equal(percent(42.56), "42.6%");
+  assert.equal(percent(0), "0.0%");
+  assert.equal(percent(-3.14), "-3.1%");
+  for (const bad of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY]) assert.equal(percent(bad), "—");
+  assert.equal(remainingOf(84.2), 15.8);
+  assert.equal(remainingOf(0), 100);
+  assert.equal(remainingOf(100), 0);
+  assert.equal(remainingOf(84.0), 16);
+});
+
+guiTest("GUI format：consumedPercent 负号、一位小数，0 也带符号（-0.0%）", () => {
+  const { consumedPercent } = guiFormat;
+  assert.equal(consumedPercent(12.34), "-12.3%");
+  assert.equal(consumedPercent(0), "-0.0%");
+  assert.equal(consumedPercent(-5), "-5.0%");
+  for (const bad of [null, undefined, Number.NaN]) assert.equal(consumedPercent(bad), "—");
+});
+
+guiTest("GUI format：severityColor 阈值 <70 success / 70–<90 warning / ≥90 danger / 非法 undefined", () => {
+  const { severityColor } = guiFormat;
+  assert.equal(severityColor(0), "status-success");
+  assert.equal(severityColor(69.9), "status-success");
+  assert.equal(severityColor(70), "status-warning");
+  assert.equal(severityColor(89.99), "status-warning");
+  assert.equal(severityColor(90), "status-danger");
+  assert.equal(severityColor(100), "status-danger");
+  for (const bad of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY]) assert.equal(severityColor(bad), undefined);
+});
+
+guiTest("GUI format：tokenTotal 使用全称 Token，K/M/B 两位小数，负值夹 0", () => {
+  const { tokenTotal } = guiFormat;
+  assert.equal(tokenTotal(0), "0 Token");
+  assert.equal(tokenTotal(999.4), "999 Token");
+  assert.equal(tokenTotal(999.6), "1000 Token");
+  assert.equal(tokenTotal(1000), "1.00K Token");
+  assert.equal(tokenTotal(1234567), "1.23M Token");
+  assert.equal(tokenTotal(2_000_000_000), "2.00B Token");
+  assert.equal(tokenTotal(-5), "0 Token");
+  for (const bad of [null, undefined, Number.NaN]) assert.equal(tokenTotal(bad), "");
+  assert.ok(!/tok(?!en)/i.test(tokenTotal(1234567).replace(/Token/g, "")));
+});
+
+guiTest("GUI format：consumedCredits / creditsPair 千分位、负号、缺失空串", () => {
+  const { consumedCredits, creditsPair } = guiFormat;
+  assert.equal(consumedCredits(4292.4), "-4,292");
+  assert.equal(consumedCredits(0), "-0");
+  assert.equal(consumedCredits(-1234.6), "-1,235");
+  for (const bad of [null, undefined, Number.NaN]) assert.equal(consumedCredits(bad), "");
+  assert.equal(creditsPair(40708, 45000), "40,708/45,000");
+  assert.equal(creditsPair(0, 0), "0/0");
+  assert.equal(creditsPair(null, 45000), "");
+  assert.equal(creditsPair(40708, null), "");
+  assert.equal(creditsPair(undefined, undefined), "");
+});
+
+guiTest("GUI format：discountFolds 折数换算（0.4→4 折，0.08→0.8 折）与非法值", () => {
+  const { discountFolds } = guiFormat;
+  assert.equal(discountFolds(0.4), "4 折");
+  assert.equal(discountFolds(0.08), "0.8 折");
+  assert.equal(discountFolds(0.85), "8.5 折");
+  assert.equal(discountFolds(0.8), "8 折");
+  assert.equal(discountFolds(1), "10 折");
+  for (const bad of [0, -0.5, null, undefined, Number.NaN]) assert.equal(discountFolds(bad), "—");
+});
+
+guiTest("GUI format：shortDuration 与 core fmtShortDur 同规则（秒/分/时/天档位）", () => {
+  const { shortDuration } = guiFormat;
+  const cases = [0, -5, 1, 500, 1000, 59999, 60000, 90000, 3_599_999, 3_600_000, 3_660_000, 86_399_999, 86_400_000, 90_000_000, 12 * 3_600_000 + 5 * 60_000];
+  for (const ms of cases) assert.equal(shortDuration(ms), fmtShortDur(ms), `ms=${ms}`);
+  assert.equal(shortDuration(59999), "60s");
+  assert.equal(shortDuration(60_000), "1m");
+  assert.equal(shortDuration(3_600_000), "1h0m");
+  assert.equal(shortDuration(86_400_000), "1d0h");
+  assert.equal(shortDuration(90_000_000), "1d1h");
+});
+
+guiTest("GUI format：clockText 本地 HH:MM:SS 与非法值", () => {
+  const { clockText } = guiFormat;
+  const local = new Date(2026, 0, 2, 3, 4, 5);
+  assert.equal(clockText(local.toISOString()), "03:04:05");
+  assert.equal(clockText("not-a-date"), "—");
+  assert.equal(clockText(""), "—");
+  assert.equal(clockText(null), "—");
+  assert.equal(clockText(undefined), "—");
+});
+
+guiTest("GUI format：storageLabel dpapi / session / 其他", () => {
+  const { storageLabel } = guiFormat;
+  assert.equal(storageLabel("dpapi"), "已加密保存（DPAPI）");
+  assert.equal(storageLabel("session"), "仅本次会话");
+  assert.equal(storageLabel("none"), "未保存");
+  assert.equal(storageLabel(undefined), "未保存");
+});
+
+guiTest("GUI format：windowCountdown 北京时间、跨夜窗口与边界（进行中/未开始）", () => {
+  const { windowCountdown } = guiFormat;
+  const sh = (hour, minute) => Date.UTC(2026, 0, 10, hour, minute) - 8 * 3_600_000;
+  const night = { start: "22:00", end: "08:00", tz: "Asia/Shanghai" };
+  const day = { start: "09:00", end: "18:00", tz: "Asia/Shanghai" };
+  assert.equal(windowCountdown(night, sh(23, 0)), "进行中 · 9h0m 后结束");
+  assert.equal(windowCountdown(night, sh(3, 0)), "进行中 · 5h0m 后结束");
+  assert.equal(windowCountdown(night, sh(12, 0)), "10h0m 后开始");
+  assert.equal(windowCountdown(night, sh(22, 0)), "进行中 · 10h0m 后结束");
+  assert.equal(windowCountdown(night, sh(8, 0)), "14h0m 后开始");
+  assert.equal(windowCountdown(day, sh(10, 30)), "进行中 · 7h30m 后结束");
+  assert.equal(windowCountdown(day, sh(8, 0)), "1h0m 后开始");
+  assert.equal(windowCountdown(day, sh(18, 0)), "15h0m 后开始");
+  assert.equal(windowCountdown({ start: "9:00", end: "18:00" }, sh(10, 30)), "进行中 · 7h30m 后结束");
+  const shs = (hour, minute, second) => Date.UTC(2026, 0, 10, hour, minute, second) - 8 * 3_600_000;
+  assert.equal(windowCountdown(night, shs(7, 59, 40)), "进行中 · 20s 后结束");
+  assert.equal(windowCountdown(day, shs(8, 59, 40)), "20s 后开始");
+  assert.equal(windowCountdown(day, shs(17, 59, 30)), "进行中 · 30s 后结束");
+});
+
+guiTest("GUI format：windowCountdown 非法/缺失窗口返回空串", () => {
+  const { windowCountdown } = guiFormat;
+  const now = Date.UTC(2026, 0, 10, 4, 0);
+  assert.equal(windowCountdown(null, now), "");
+  assert.equal(windowCountdown(undefined, now), "");
+  assert.equal(windowCountdown({ start: "25:00", end: "08:00" }, now), "");
+  assert.equal(windowCountdown({ start: "22:60", end: "08:00" }, now), "");
+  assert.equal(windowCountdown({ start: "22:00" }, now), "");
+  assert.equal(windowCountdown({ start: "", end: "" }, now), "");
+});
+
+// ───────────── gui/store.js ─────────────
+
+guiTest("GUI store：RPC id 与 QuotaRpc.id 一致且不含 /，方法名与 server handler 一致", async () => {
+  const rpcSrc = fs.readFileSync("src/shared/rpc.ts", "utf8");
+  const rpcMethods = [...rpcSrc.matchAll(/^\s{4}(\w+): \{ input:/gm)].map((m) => m[1]);
+  const serverSrc = fs.readFileSync("src/server/rpc.ts", "utf8");
+  const serverMethods = [...serverSrc.matchAll(/^\s{4}(\w+): async/gm)].map((m) => m[1]);
+  const storeSrc = fs.readFileSync("gui/store.js", "utf8");
+  const storeRpcId = /const RPC_ID = "([^"]+)"/.exec(storeSrc)[1];
+  const storeMethods = [...new Set([...storeSrc.matchAll(/\brpc\("(\w+)"/g)].map((m) => m[1]))];
+  const rpcBundle = await build({
+    entryPoints: ["src/shared/rpc.ts"],
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    write: false,
+    logLevel: "silent",
+  });
+  const { QuotaRpc } = await import(
+    `data:text/javascript;base64,${Buffer.from(rpcBundle.outputFiles[0].text).toString("base64")}`
+  );
+  assert.equal(storeRpcId, QuotaRpc.id);
+  assert.equal(storeRpcId, GUI_RPC_ID);
+  assert.ok(!storeRpcId.includes("/"), "Desktop Server.RpcAsync 按单路径段取 rpcId，不能含 /");
+  assert.equal(rpcMethods.length, 7);
+  assert.deepEqual([...storeMethods].sort(), [...rpcMethods].sort());
+  assert.deepEqual([...serverMethods].sort(), [...rpcMethods].sort());
+
+  const env = createGuiStore();
+  try {
+    await env.harness.flush();
+    for (const call of env.rpcCalls) {
+      assert.equal(call.rpcId, storeRpcId);
+      assert.ok(rpcMethods.includes(call.method), `store 调用了契约外方法 ${call.method}`);
+    }
+  } finally {
+    env.cleanup();
+  }
+});
+
+guiTest("GUI store：各方法入参与 rpc.ts 契约一致（status.force / loginStart.adapter / submitCookie.cookie 去空白）", async () => {
+  const env = createGuiStore((_rpcId, method) =>
+    method === "submitCookie" ? rpcOk({ ok: false, message: "bad" }) : rpcOk(defaultGuiOutput(method)),
+  );
+  try {
+    await env.harness.flush();
+    await env.store.refresh(true);
+    await env.store.detect();
+    await env.store.startLogin("cdp-own-profile");
+    await env.harness.flush();
+    await env.store.cancelLogin();
+    await env.store.submitCookie("  a=1; b=2  ");
+    await env.store.forget();
+    await env.harness.flush();
+    for (const call of env.rpcCalls) assert.equal(call.rpcId, GUI_RPC_ID);
+    assert.deepEqual(env.calls("status").map((c) => c.input), [{ force: false }, { force: true }, { force: true }]);
+    assert.deepEqual(env.calls("detect").map((c) => c.input), [{}]);
+    assert.deepEqual(env.calls("loginStart").map((c) => c.input), [{ adapter: "cdp-own-profile" }]);
+    assert.deepEqual(env.calls("loginState").map((c) => c.input), [{}]);
+    assert.deepEqual(env.calls("loginCancel").map((c) => c.input), [{}]);
+    assert.deepEqual(env.calls("submitCookie").map((c) => c.input), [{ cookie: "a=1; b=2" }]);
+    assert.deepEqual(env.calls("forget").map((c) => c.input), [{}]);
+  } finally {
+    env.cleanup();
+  }
+});
+
+guiTest("GUI store：status 成功解包 res.json.output 并清空错误、结束 refreshing", async () => {
+  const panel = sampleGuiPanel();
+  const env = createGuiStore((_rpcId, method) => (method === "status" ? rpcOk(panel) : rpcOk(defaultGuiOutput(method))));
+  try {
+    await env.harness.flush();
+    assert.equal(env.store.state.data, panel);
+    assert.equal(env.store.state.error, null);
+    assert.equal(env.store.state.refreshing, false);
+    assert.ok(env.fires.length >= 2, "状态变化应 Fire ScriptSignal");
+    assert.equal(env.rpcCalls[0].method, "status");
+    assert.deepEqual(env.rpcCalls[0].input, { force: false });
+  } finally {
+    env.cleanup();
+  }
+});
+
+guiTest("GUI store：成功响应无 { output } 包裹时退回原始 body", async () => {
+  const panel = sampleGuiPanel();
+  const env = createGuiStore((_rpcId, method) => (method === "status" ? rpcRaw(panel) : rpcOk(defaultGuiOutput(method))));
+  try {
+    await env.harness.flush();
+    assert.equal(env.store.state.data, panel);
+    assert.equal(env.store.state.error, null);
+  } finally {
+    env.cleanup();
+  }
+});
+
+guiTest("GUI store：非 2xx 按 res.json.message → res.json.data.message → 连接文案 取错误", async () => {
+  const cases = [
+    [{ message: "额度接口失败" }, "额度接口失败"],
+    [{ data: { message: "内部错误" } }, "内部错误"],
+    [{ message: "外层", data: { message: "内层" } }, "外层"],
+    [{ message: "", data: { message: "回退内层" } }, "回退内层"],
+    [{}, "Server 未连接，稍后重试"],
+    [null, "Server 未连接，稍后重试"],
+    [undefined, "Server 未连接，稍后重试"],
+  ];
+  for (const [json, expected] of cases) {
+    const env = createGuiStore((_rpcId, method) => (method === "status" ? rpcErr(json, 400) : rpcOk(defaultGuiOutput(method))));
+    try {
+      await env.harness.flush();
+      assert.equal(env.store.state.error, expected, JSON.stringify(json));
+      assert.equal(env.store.state.data, null);
+      assert.equal(env.store.state.refreshing, false);
+      assert.equal(env.toasts.length, 0, "轮询失败不弹 toast");
+    } finally {
+      env.cleanup();
+    }
+  }
+});
+
+guiTest("GUI store：RpcAsync reject → Server 未连接，稍后重试（不抛到调用方）", async () => {
+  for (const mode of ["reject", "undefined"]) {
+    const env = createGuiStore((_rpcId, method) => {
+      if (method !== "status") return rpcOk(defaultGuiOutput(method));
+      if (mode === "reject") throw new Error("transport down");
+      return undefined;
+    });
+    try {
+      await env.harness.flush();
+      assert.equal(env.store.state.error, "Server 未连接，稍后重试");
+      assert.equal(env.store.state.data, null);
+      assert.equal(env.store.state.refreshing, false);
+    } finally {
+      env.cleanup();
+    }
+  }
+});
+
+guiTest("GUI store：refresh 进行中重入被忽略（不并发、不提前清 refreshing）", async () => {
+  const first = deferred();
+  let pending = first;
+  const env = createGuiStore((_rpcId, method) => (method === "status" && pending ? pending.promise : rpcOk(defaultGuiOutput(method))));
+  try {
+    assert.equal(env.rpcCalls.length, 1);
+    assert.equal(env.store.state.refreshing, true);
+    await env.store.refresh(false);
+    assert.equal(env.rpcCalls.length, 1);
+    assert.equal(env.store.state.refreshing, true);
+    first.resolve(rpcOk(sampleGuiPanel()));
+    pending = null;
+    await env.harness.flush();
+    assert.equal(env.store.state.data.version, "0.3.8");
+    assert.equal(env.store.state.refreshing, false);
+
+    const second = deferred();
+    pending = second;
+    const p1 = env.store.refresh(true);
+    const p2 = env.store.refresh(true);
+    assert.equal(env.rpcCalls.length, 2);
+    second.resolve(rpcOk(sampleGuiPanel()));
+    await Promise.all([p1, p2]);
+    await env.harness.flush();
+    assert.equal(env.rpcCalls.length, 2);
+    assert.equal(env.store.state.refreshing, false);
+  } finally {
+    env.cleanup();
+  }
+});
+
+guiTest("GUI store：refresh 首帧 force=false，之后每 60s force=true", async () => {
+  const env = createGuiStore();
+  try {
+    await env.harness.flush();
+    assert.deepEqual(env.calls("status").map((c) => c.input), [{ force: false }]);
+    const wait = env.harness.waits.find((w) => w.seconds === 60);
+    assert.ok(wait, "首帧后应注册 60s task.wait");
+    await advanceWait(env.harness, 60);
+    assert.deepEqual(env.calls("status").map((c) => c.input), [{ force: false }, { force: true }]);
+    assert.ok(env.harness.waits.some((w) => w.seconds === 60), "刷新后继续每 60s 轮询");
+  } finally {
+    env.cleanup();
+  }
+});
+
+guiTest("GUI store：dispose 取消 status/login 循环任务并阻止后续 RPC 与 Fire", async () => {
+  const env = createGuiStore((_rpcId, method) => {
+    if (method === "status") return rpcOk(sampleGuiPanel());
+    if (method === "loginStart") return rpcOk({ ok: true });
+    if (method === "loginState") return rpcOk({ active: true, done: false });
+    return rpcOk({ ok: true });
+  });
+  try {
+    await env.harness.flush();
+    await env.store.startLogin("cdp-own-profile");
+    await env.harness.flush();
+    assert.equal(env.harness.handles.length, 2);
+    env.store.dispose();
+    assert.equal(env.harness.cancelled.length, 2);
+    assert.ok(env.harness.handles.every((h) => h.cancelled));
+    const callsAfter = env.rpcCalls.length;
+    const firesAfter = env.fires.length;
+    await env.store.refresh(true);
+    await env.store.detect();
+    await env.store.startLogin("cdp-own-profile");
+    await env.store.submitCookie("abc=1");
+    await env.store.forget();
+    await env.store.cancelLogin();
+    for (const wait of env.harness.waits.splice(0)) wait.resolve(wait.seconds);
+    await env.harness.flush();
+    assert.equal(env.rpcCalls.length, callsAfter);
+    assert.equal(env.fires.length, firesAfter);
+    assert.equal(env.toasts.length, 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+guiTest("GUI store：detect 成功/失败文案与 busy 重入保护", async () => {
+  const pending = deferred();
+  const env = createGuiStore((_rpcId, method) => (method === "detect" ? pending.promise : rpcOk(defaultGuiOutput(method))));
+  try {
+    await env.harness.flush();
+    const p1 = env.store.detect();
+    assert.equal(env.store.state.busy, true);
+    assert.equal(env.store.state.authError, null);
+    await env.store.detect(); // busy 重入被忽略
+    assert.equal(env.calls("detect").length, 1);
+    const detection = sampleGuiDetection();
+    pending.resolve(rpcOk(detection));
+    await p1;
+    await env.harness.flush();
+    assert.deepEqual(env.store.state.detection, detection);
+    assert.equal(env.store.state.busy, false);
+  } finally {
+    env.cleanup();
+  }
+  for (const [name, reply] of [
+    ["message", () => rpcErr({ message: "boom" })],
+    ["reject", () => { throw new Error("net"); }],
+  ]) {
+    const bad = createGuiStore((_rpcId, method) => (method === "detect" ? reply() : rpcOk(defaultGuiOutput(method))));
+    try {
+      await bad.harness.flush();
+      await bad.store.detect();
+      await bad.harness.flush();
+      assert.equal(
+        bad.store.state.authError,
+        name === "message" ? "无法检测浏览器：boom" : "无法检测浏览器：Server 未连接，稍后重试",
+      );
+      assert.equal(bad.store.state.busy, false);
+      assert.equal(bad.store.state.detection, null);
+    } finally {
+      bad.cleanup();
+    }
+  }
+});
+
+guiTest("GUI store：startLogin 先 loginStart 再 1s 轮询 loginState，done 后停止并刷新", async () => {
+  const states = [
+    { active: true, done: false, phase: "waiting-login", secondsLeft: 179 },
+    { active: true, done: false, phase: "verifying" },
+    { active: false, done: true, ok: true, storage: "dpapi" },
+  ];
+  let index = 0;
+  const env = createGuiStore((_rpcId, method) => {
+    if (method === "status") return rpcOk(sampleGuiPanel());
+    if (method === "loginStart") return rpcOk({ ok: true });
+    if (method === "loginState") return rpcOk(states[Math.min(index++, states.length - 1)]);
+    return rpcOk({ ok: true });
+  });
+  try {
+    await env.harness.flush();
+    await env.store.startLogin("cdp-own-profile");
+    assert.deepEqual(env.store.state.login, { active: true, done: false, phase: "launching" });
+    assert.equal(env.store.state.busy, true);
+    await env.harness.flush();
+    assert.equal(env.calls("loginState").length, 1);
+    assert.deepEqual(env.calls("loginState")[0].input, {});
+    assert.deepEqual(env.store.state.login, states[0]);
+    assert.equal(env.harness.waits.filter((w) => w.seconds === 1).length, 1);
+    await advanceWait(env.harness, 1);
+    assert.equal(env.calls("loginState").length, 2);
+    assert.deepEqual(env.store.state.login, states[1]);
+    await advanceWait(env.harness, 1);
+    assert.equal(env.calls("loginState").length, 3);
+    assert.equal(env.store.state.login, null);
+    assert.equal(env.store.state.busy, false);
+    assert.deepEqual(env.toasts.at(-1), {
+      title: "Token Plan",
+      description: "授权成功 · 已加密保存（DPAPI）",
+      variant: "success",
+    });
+    assert.deepEqual(env.calls("status").at(-1).input, { force: true });
+    assert.equal(env.harness.waits.filter((w) => w.seconds === 1).length, 0, "done 后不再轮询");
+  } finally {
+    env.cleanup();
+  }
+});
+
+guiTest("GUI store：login 成功 toast 文案（DPAPI / 仅本次会话 / 无 storage）", async () => {
+  const cases = [
+    ["dpapi", "授权成功 · 已加密保存（DPAPI）"],
+    ["session", "授权成功 · 仅本次会话"],
+    [undefined, "授权成功"],
+  ];
+  for (const [storage, description] of cases) {
+    const env = createGuiStore((_rpcId, method) => {
+      if (method === "status") return rpcOk(sampleGuiPanel());
+      if (method === "loginStart") return rpcOk({ ok: true });
+      if (method === "loginState") return rpcOk({ active: false, done: true, ok: true, ...(storage ? { storage } : {}) });
+      return rpcOk({ ok: true });
+    });
+    try {
+      await env.harness.flush();
+      await env.store.startLogin("cdp-own-profile");
+      await env.harness.flush();
+      assert.deepEqual(env.toasts.at(-1), { title: "Token Plan", description, variant: "success" });
+      assert.equal(env.store.state.login, null);
+      assert.equal(env.store.state.busy, false);
+      assert.deepEqual(env.calls("status").at(-1).input, { force: true });
+    } finally {
+      env.cleanup();
+    }
+  }
+});
+
+guiTest("GUI store：login 失败（ok:false / message 缺省）写 authError 并清 login/busy", async () => {
+  const cases = [
+    [{ active: false, done: true, ok: false, message: "登录超时" }, "登录超时"],
+    [{ active: false, done: true, ok: false }, "授权失败"],
+    [{ active: false, done: true, ok: false, message: null }, "授权失败"],
+  ];
+  for (const [loginState, expected] of cases) {
+    const env = createGuiStore((_rpcId, method) => {
+      if (method === "status") return rpcOk(sampleGuiPanel());
+      if (method === "loginStart") return rpcOk({ ok: true });
+      if (method === "loginState") return rpcOk(loginState);
+      return rpcOk({ ok: true });
+    });
+    try {
+      await env.harness.flush();
+      await env.store.startLogin("cdp-own-profile");
+      await env.harness.flush();
+      assert.equal(env.store.state.authError, expected);
+      assert.equal(env.store.state.login, null);
+      assert.equal(env.store.state.busy, false);
+      assert.equal(env.toasts.length, 0);
+      assert.equal(env.harness.waits.filter((w) => w.seconds === 1).length, 0);
+    } finally {
+      env.cleanup();
+    }
+  }
+});
+
+guiTest("GUI store：loginStart 失败（reject / ok:false / 非 2xx）文案与状态", async () => {
+  const cases = [
+    [() => { throw new Error("x"); }, "无法启动授权：Server 未连接，稍后重试"],
+    [() => rpcOk({ ok: false, message: "授权已在进行中" }), "授权已在进行中"],
+    [() => rpcOk({ ok: false }), "无法启动授权"],
+    [() => rpcErr({ message: "登录启动失败" }), "无法启动授权：登录启动失败"],
+  ];
+  for (const [reply, expected] of cases) {
+    const env = createGuiStore((_rpcId, method) => (method === "loginStart" ? reply() : rpcOk(defaultGuiOutput(method))));
+    try {
+      await env.harness.flush();
+      await env.store.startLogin("cdp-own-profile");
+      await env.harness.flush();
+      assert.equal(env.store.state.authError, expected);
+      assert.equal(env.store.state.login, null);
+      assert.equal(env.store.state.busy, false);
+      assert.equal(env.calls("loginState").length, 0);
+      assert.equal(env.harness.waits.filter((w) => w.seconds === 1).length, 0);
+    } finally {
+      env.cleanup();
+    }
+  }
+});
+
+guiTest("GUI store：loginState RPC 失败写授权状态查询失败并停止轮询", async () => {
+  const env = createGuiStore((_rpcId, method) => {
+    if (method === "status") return rpcOk(sampleGuiPanel());
+    if (method === "loginStart") return rpcOk({ ok: true });
+    if (method === "loginState") return rpcErr({ message: "boom" });
+    return rpcOk({ ok: true });
+  });
+  try {
+    await env.harness.flush();
+    await env.store.startLogin("cdp-own-profile");
+    await env.harness.flush();
+    assert.equal(env.store.state.authError, "授权状态查询失败：boom");
+    assert.equal(env.store.state.login, null);
+    assert.equal(env.store.state.busy, false);
+    assert.equal(env.calls("loginState").length, 1);
+    assert.equal(env.harness.waits.filter((w) => w.seconds === 1).length, 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+guiTest("GUI store：login 超过 5 分钟停止轮询并报授权超时（边界 > 5min）", async () => {
+  const realNow = Date.now;
+  let now = 1_000_000;
+  Date.now = () => now;
+  try {
+    const env = createGuiStore((_rpcId, method) => {
+      if (method === "status") return rpcOk(sampleGuiPanel());
+      if (method === "loginStart") return rpcOk({ ok: true });
+      if (method === "loginState") return rpcOk({ active: true, done: false });
+      return rpcOk({ ok: true });
+    });
+    try {
+      await env.harness.flush();
+      await env.store.startLogin("cdp-own-profile");
+      await env.harness.flush();
+      assert.equal(env.calls("loginState").length, 1);
+      now = 1_000_000 + 5 * 60_000; // 恰好 5 分钟：仍在轮询
+      await advanceWait(env.harness, 1);
+      assert.equal(env.calls("loginState").length, 2);
+      now += 1;
+      await advanceWait(env.harness, 1);
+      assert.equal(env.calls("loginState").length, 2);
+      assert.equal(env.store.state.authError, "授权超时，请重试");
+      assert.equal(env.store.state.busy, false);
+      assert.equal(env.store.state.login, null);
+      assert.equal(env.harness.waits.filter((w) => w.seconds === 1).length, 0);
+    } finally {
+      env.cleanup();
+    }
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+guiTest("GUI store：cancelLogin toast 已取消授权，代际递增并停止后续轮询", async () => {
+  const env = createGuiStore((_rpcId, method) => {
+    if (method === "status") return rpcOk(sampleGuiPanel());
+    if (method === "loginStart") return rpcOk({ ok: true });
+    if (method === "loginState") return rpcOk({ active: true, done: false });
+    if (method === "loginCancel") return rpcOk({ ok: true });
+    return rpcOk({ ok: true });
+  });
+  try {
+    await env.harness.flush();
+    await env.store.startLogin("cdp-own-profile");
+    await env.harness.flush();
+    assert.equal(env.calls("loginState").length, 1);
+    await env.store.cancelLogin();
+    await env.harness.flush();
+    assert.deepEqual(env.toasts.at(-1), { title: "Token Plan", description: "已取消授权", variant: "success" });
+    assert.equal(env.store.state.busy, false);
+    assert.equal(env.store.state.login, null);
+    assert.deepEqual(env.calls("loginCancel").map((c) => c.input), [{}]);
+    if (env.harness.waits.some((w) => w.seconds === 1)) await advanceWait(env.harness, 1);
+    await env.harness.flush();
+    assert.equal(env.calls("loginState").length, 1, "取消后轮询不得继续");
+  } finally {
+    env.cleanup();
+  }
+
+  const failing = createGuiStore((_rpcId, method) => {
+    if (method === "status") return rpcOk(sampleGuiPanel());
+    if (method === "loginStart") return rpcOk({ ok: true });
+    if (method === "loginState") return rpcOk({ active: true, done: false });
+    if (method === "loginCancel") return rpcErr({ message: "取消失败" });
+    return rpcOk({ ok: true });
+  });
+  try {
+    await failing.harness.flush();
+    await failing.store.startLogin("cdp-own-profile");
+    await failing.harness.flush();
+    await failing.store.cancelLogin();
+    await failing.harness.flush();
+    assert.equal(failing.store.state.authError, "取消授权失败：取消失败");
+    assert.equal(failing.store.state.busy, false);
+    assert.equal(failing.store.state.login, null);
+    assert.equal(failing.toasts.length, 0);
+  } finally {
+    failing.cleanup();
+  }
+});
+
+guiTest("GUI store：submitCookie 空白拒绝（Cookie 为空），去空白后提交并成功 toast+刷新", async () => {
+  for (const blank of ["", "   ", null, undefined]) {
+    const env = createGuiStore();
+    try {
+      await env.harness.flush();
+      await env.store.submitCookie(blank);
+      assert.equal(env.store.state.authError, "Cookie 为空");
+      assert.equal(env.store.state.busy, false);
+      assert.equal(env.calls("submitCookie").length, 0);
+    } finally {
+      env.cleanup();
+    }
+  }
+  const ok = createGuiStore((_rpcId, method) => {
+    if (method === "status") return rpcOk(sampleGuiPanel());
+    if (method === "submitCookie") return rpcOk({ ok: true, storage: "dpapi" });
+    return rpcOk(defaultGuiOutput(method));
+  });
+  try {
+    await ok.harness.flush();
+    await ok.store.submitCookie("  c=1; d=2  ");
+    await ok.harness.flush();
+    assert.deepEqual(ok.calls("submitCookie").map((c) => c.input), [{ cookie: "c=1; d=2" }]);
+    assert.deepEqual(ok.toasts.at(-1), {
+      title: "Token Plan",
+      description: "授权成功 · 已加密保存（DPAPI）",
+      variant: "success",
+    });
+    assert.equal(ok.store.state.busy, false);
+    assert.deepEqual(ok.calls("status").at(-1).input, { force: true });
+  } finally {
+    ok.cleanup();
+  }
+});
+
+guiTest("GUI store：submitCookie 失败/异常写 authError（不 toast）并复位 busy", async () => {
+  const cases = [
+    [() => rpcOk({ ok: false, message: "Cookie 无效" }), "Cookie 无效"],
+    [() => rpcOk({ ok: false }), "授权失败"],
+    [() => rpcErr({ message: "网关拒绝" }), "提交 Cookie 失败：网关拒绝"],
+    [() => { throw new Error("net"); }, "提交 Cookie 失败：Server 未连接，稍后重试"],
+  ];
+  for (const [reply, expected] of cases) {
+    const env = createGuiStore((_rpcId, method) => (method === "submitCookie" ? reply() : rpcOk(defaultGuiOutput(method))));
+    try {
+      await env.harness.flush();
+      await env.store.submitCookie("c=1");
+      await env.harness.flush();
+      assert.equal(env.store.state.authError, expected);
+      assert.equal(env.store.state.busy, false);
+      assert.equal(env.toasts.length, 0);
+    } finally {
+      env.cleanup();
+    }
+  }
+});
+
+guiTest("GUI store：forget 成功 toast 已退出登录并强制刷新；异常文案", async () => {
+  const env = createGuiStore((_rpcId, method) => {
+    if (method === "status") return rpcOk(sampleGuiPanel());
+    if (method === "forget") return rpcOk({ ok: true });
+    return rpcOk(defaultGuiOutput(method));
+  });
+  try {
+    await env.harness.flush();
+    await env.store.forget();
+    await env.harness.flush();
+    assert.deepEqual(env.toasts.at(-1), {
+      title: "Token Plan",
+      description: "已退出登录，凭证已清除",
+      variant: "success",
+    });
+    assert.equal(env.store.state.busy, false);
+    assert.deepEqual(env.calls("status").at(-1).input, { force: true });
+  } finally {
+    env.cleanup();
+  }
+  const bad = createGuiStore((_rpcId, method) => (method === "forget" ? rpcErr({ message: "清除失败" }) : rpcOk(defaultGuiOutput(method))));
+  try {
+    await bad.harness.flush();
+    await bad.store.forget();
+    await bad.harness.flush();
+    assert.equal(bad.store.state.authError, "退出登录失败：清除失败");
+    assert.equal(bad.store.state.busy, false);
+    assert.equal(bad.toasts.length, 0);
+  } finally {
+    bad.cleanup();
+  }
+  const declined = createGuiStore((_rpcId, method) => {
+    if (method === "status") return rpcOk(sampleGuiPanel());
+    if (method === "forget") return rpcOk({ ok: false, message: "清除凭证失败 · 请重试" });
+    return rpcOk(defaultGuiOutput(method));
+  });
+  try {
+    await declined.harness.flush();
+    const statusBefore = declined.calls("status").length;
+    await declined.store.forget();
+    await declined.harness.flush();
+    assert.equal(declined.store.state.authError, "清除凭证失败 · 请重试");
+    assert.equal(declined.store.state.busy, false);
+    assert.equal(declined.toasts.length, 0, "ActionResult.ok=false 不得 toast 已退出登录");
+    assert.equal(declined.calls("status").length, statusBefore, "ActionResult.ok=false 不得触发刷新");
+  } finally {
+    declined.cleanup();
+  }
+  const bare = createGuiStore((_rpcId, method) => (method === "forget" ? rpcOk({ ok: false }) : rpcOk(defaultGuiOutput(method))));
+  try {
+    await bare.harness.flush();
+    await bare.store.forget();
+    await bare.harness.flush();
+    assert.equal(bare.store.state.authError, "退出登录失败");
+    assert.equal(bare.toasts.length, 0);
+  } finally {
+    bare.cleanup();
+  }
+});
+
+guiTest("GUI store：busy 期间 startLogin/detect/submitCookie/forget 全部重入被忽略", async () => {
+  const gate = deferred();
+  const env = createGuiStore((_rpcId, method) => (method === "detect" ? gate.promise : rpcOk(defaultGuiOutput(method))));
+  try {
+    await env.harness.flush();
+    const pending = env.store.detect();
+    assert.equal(env.store.state.busy, true);
+    assert.equal(env.calls("detect").length, 1);
+    await env.store.startLogin("cdp-own-profile");
+    await env.store.submitCookie("abc=1");
+    await env.store.submitCookie("");
+    await env.store.forget();
+    await env.store.detect();
+    await env.harness.flush();
+    assert.equal(env.calls("detect").length, 1);
+    assert.equal(env.calls("loginStart").length, 0);
+    assert.equal(env.calls("submitCookie").length, 0);
+    assert.equal(env.calls("forget").length, 0);
+    assert.equal(env.store.state.authError, null, "busy 时空白 Cookie 不得覆盖 authError");
+    assert.equal(env.store.state.busy, true);
+    gate.resolve(rpcOk(sampleGuiDetection()));
+    await pending;
+    await env.harness.flush();
+    assert.equal(env.store.state.busy, false);
+    assert.deepEqual(env.store.state.detection, sampleGuiDetection());
+  } finally {
+    env.cleanup();
+  }
+});
+
+guiTest("GUI store：setView 更新视图状态并 Fire；dispose 后不再 Fire", async () => {
+  const env = createGuiStore();
+  try {
+    await env.harness.flush();
+    const before = env.version();
+    env.store.setView({ showCookie: true, showAdapters: true });
+    assert.equal(env.store.state.showCookie, true);
+    assert.equal(env.store.state.showAdapters, true);
+    assert.equal(env.version(), before + 1);
+    assert.equal(env.store.version(), env.version());
+    env.store.dispose();
+    const afterDispose = env.version();
+    env.store.setView({ showCookie: false });
+    assert.equal(env.store.state.showCookie, false);
+    assert.equal(env.version(), afterDispose);
+  } finally {
+    env.cleanup();
+  }
+});
+
+// ───────────── gui/init.js ─────────────
+
+function walkUi(value, visit) {
+  if (Array.isArray(value)) {
+    for (const item of value) walkUi(item, visit);
+    return;
+  }
+  if (!value || typeof value !== "object") return;
+  if (value.__ui) {
+    visit(value);
+    for (const arg of value.args) walkUi(arg, visit);
+  }
+}
+
+function uiStrings(root) {
+  const out = [];
+  walkUi(root, (node) => {
+    if (node.__ui === "text" && typeof node.args[0] === "string") out.push(node.args[0]);
+  });
+  return out;
+}
+
+function uiButtons(root) {
+  const out = [];
+  walkUi(root, (node) => {
+    if (node.__ui === "button") out.push(node.args[0]);
+  });
+  return out;
+}
+
+function createGuiInitEnv(rpc) {
+  const harness = makeGuiTask();
+  const events = [];
+  const uiNodes = [];
+  const registered = { panels: [], settingsPages: [], commands: [], dialogs: [] };
+  const disposers = [];
+  const contribution = { Withdraw() {}, Refresh() {} };
+  let routed = null;
+  let version = 0;
+  const defaultRpc = (_rpcId, method) => rpcOk(defaultGuiOutput(method));
+  const services = {
+    Server: {
+      RpcAsync: async (rpcId, method, input) => {
+        events.push(["rpc", rpcId, method, input]);
+        return rpc ? rpc(rpcId, method, input) : defaultRpc(rpcId, method);
+      },
+    },
+    Toast: { Show: (spec) => (events.push(["toast", spec.description]), { Dismiss() {}, Update() {} }) },
+    Layout: {
+      OpenPanel: (id, options) => events.push(["OpenPanel", id, options]),
+      OpenSettings: (id) => events.push(["OpenSettings", id]),
+    },
+    Sessions: { Routed: () => routed },
+    Dialog: { Open: (id) => events.push(["DialogOpen", id]), Close: () => events.push(["DialogClose"]) },
+    System: { OpenExternal: (url) => events.push(["OpenExternal", url]) },
+  };
+  const ui = new Proxy(
+    { hex: (color) => color },
+    {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        return (...args) => {
+          const node = { __ui: String(prop), args };
+          uiNodes.push(node);
+          return node;
+        };
+      },
+    },
+  );
+  const ctx = {
+    CreateSignal: () => ({
+      Version: () => version,
+      Fire: () => { version += 1; },
+      Connect: () => ({ Disconnect() {} }),
+      Once: () => ({ Disconnect() {} }),
+      Wait: () => new Promise(() => {}),
+    }),
+    CreateEditor: (initial) => {
+      let text = initial || "";
+      return { Text: () => text, SetText: (next) => { text = String(next); }, Version: () => 0 };
+    },
+    GetService: (name) => {
+      assert.ok(name in services, `init.js 请求了未知服务 ${name}`);
+      return services[name];
+    },
+    AddPanel: (spec) => (registered.panels.push(spec), contribution),
+    AddSettingsPage: (spec) => (registered.settingsPages.push(spec), contribution),
+    AddCommand: (spec) => (registered.commands.push(spec), contribution),
+    AddDialog: (spec) => (registered.dialogs.push(spec), contribution),
+    Disposing: { Connect: (callback) => (disposers.push(callback), { Disconnect() {} }) },
+  };
+  return {
+    harness,
+    events,
+    uiNodes,
+    registered,
+    disposers,
+    ctx,
+    ui,
+    pluginStub: { defineWindow: (setup) => ({ setup }) },
+    setRouted: (session) => { routed = session; },
+    version: () => version,
+    cleanup(previousTask) {
+      for (const dispose of disposers) dispose("window-close");
+      globalThis.task = previousTask;
+    },
+  };
+}
+
+async function setupGuiInit(options = {}) {
+  const previousTask = globalThis.task;
+  const env = createGuiInitEnv(options.rpc);
+  globalThis.task = env.harness.task;
+  const half = loadGuiModule("gui/init.js", { plugin: env.pluginStub, ui: env.ui });
+  await half.setup(env.ctx);
+  await env.harness.flush();
+  return { ...env, half, restore: () => env.cleanup(previousTask) };
+}
+
+guiTest("GUI init：defineWindow 注册 Panel / SettingsPage / Dialog 形状与 settings entries", async () => {
+  const env = await setupGuiInit();
+  try {
+    assert.equal(typeof env.half.setup, "function");
+    assert.equal(env.registered.panels.length, 1);
+    const panel = env.registered.panels[0];
+    assert.equal(panel.id, "dashboard");
+    assert.equal(panel.title, "Token Plan");
+    assert.ok(typeof panel.description === "string" && panel.description.length > 0);
+    assert.equal(panel.width, 340);
+    assert.equal(panel.first, true);
+    assert.deepEqual(panel.mobile, { title: "Token Plan", order: 1, kind: "tab" });
+    assert.equal(typeof panel.render, "function");
+
+    assert.equal(env.registered.settingsPages.length, 1);
+    const page = env.registered.settingsPages[0];
+    assert.equal(page.id, "tokenplan");
+    assert.equal(page.title, "Token Plan");
+    assert.deepEqual(page.entries.map((entry) => entry.id), ["quota", "discounts", "auth"]);
+    for (const entry of page.entries) {
+      assert.ok(entry.title);
+      assert.ok(entry.description);
+    }
+    assert.equal(typeof page.render, "function");
+
+    assert.equal(env.registered.dialogs.length, 1);
+    const dialog = env.registered.dialogs[0];
+    assert.equal(dialog.id, "authorize");
+    assert.equal(dialog.title, "Token Plan 授权");
+    assert.equal(dialog.size, "normal");
+    assert.equal(typeof dialog.render, "function");
+    assert.equal(typeof dialog.onDismiss, "function");
+    assert.equal(env.disposers.length, 1);
+  } finally {
+    env.restore();
+  }
+});
+
+guiTest("GUI init：命令 open（有会话→面板，无会话→设置页）与 authorize（mod+shift+t→dialog）", async () => {
+  const env = await setupGuiInit();
+  try {
+    assert.equal(env.registered.commands.length, 2);
+    const open = env.registered.commands.find((c) => c.id === "open");
+    const authorize = env.registered.commands.find((c) => c.id === "authorize");
+    assert.ok(open && authorize);
+    assert.equal(open.title, "打开 Token Plan");
+    assert.equal(open.group, "Token Plan");
+    assert.equal(open.suggested, true);
+    assert.equal(authorize.title, "Token Plan 授权");
+    assert.equal(authorize.bind, "mod+shift+t");
+    assert.equal(authorize.group, "Token Plan");
+    assert.equal(authorize.suggested, true);
+    env.setRouted(null);
+    open.run();
+    env.setRouted({ id: "ses_1" });
+    open.run();
+    authorize.run();
+    const relevant = env.events.filter((e) => ["OpenPanel", "OpenSettings", "DialogOpen"].includes(e[0]));
+    assert.deepEqual(relevant, [
+      ["OpenSettings", "tokenplan"],
+      ["OpenPanel", "dashboard", { sessionId: "ses_1" }],
+      ["DialogOpen", "authorize"],
+    ]);
+  } finally {
+    env.restore();
+  }
+});
+
+guiTest("GUI init：面板/设置页/dialog 渲染同步返回 ui 节点，Memo key/version 正确且含版本号", async () => {
+  const env = await setupGuiInit();
+  try {
+    const memoCalls = [];
+    const view = {
+      dark: true,
+      reducedMotion: false,
+      Memo(key, version, build) {
+        memoCalls.push({ key, version });
+        return build();
+      },
+      Handler: (fn) => fn,
+    };
+    const panelNode = env.registered.panels[0].render(view, {
+      sessionId: "s",
+      directory: "D:/x",
+      active: true,
+      placement: "side",
+      width: 340,
+      height: 700,
+    });
+    assert.ok(panelNode && typeof panelNode === "object" && typeof panelNode.then !== "function", "render 必须同步返回节点");
+    assert.equal(panelNode.__ui, "col");
+    assert.equal(memoCalls.length, 1);
+    assert.equal(memoCalls[0].key, "tokenplan-dashboard");
+    assert.equal(memoCalls[0].version, env.version());
+    assert.ok(memoCalls[0].version >= 1);
+    const panelText = uiStrings(panelNode).join("\n");
+    for (const expected of ["Token Plan", "v0.3.8", "月额度", "近 7 天", "近 5 小时", "模型折扣", "授权"]) {
+      assert.ok(panelText.includes(expected), `面板缺少文案 ${expected}`);
+    }
+    assert.ok(panelText.includes("≈32,655/45,000"), "credits.exact=false 应带 ≈");
+
+    const settingsNode = env.registered.settingsPages[0].render(view, {});
+    assert.ok(settingsNode && settingsNode.__ui === "col" && typeof settingsNode.then !== "function");
+    assert.equal(memoCalls[1].key, "tokenplan-settings");
+    assert.equal(memoCalls[1].version, env.version());
+    assert.ok(uiStrings(settingsNode).join("\n").includes("月额度"));
+
+    const dialogNode = env.registered.dialogs[0].render(view, {});
+    assert.ok(dialogNode && dialogNode.__ui === "col" && typeof dialogNode.then !== "function");
+    assert.equal(memoCalls[2].key, "tokenplan-authorize");
+    assert.equal(memoCalls[2].version, env.version());
+    const dialogText = uiStrings(dialogNode).join("\n");
+    assert.ok(dialogText.includes("授权状态、重新授权与粘贴 Cookie"));
+    assert.ok(uiButtons(dialogNode).some((button) => button.text === "关闭"));
+
+    // onDismiss 触发 refresh(true) → 状态变化 → signal version 递增，下次 Memo 版本变大
+    const before = env.version();
+    env.registered.dialogs[0].onDismiss();
+    await env.harness.flush();
+    assert.ok(env.version() > before);
+    env.registered.dialogs[0].render(view, {});
+    assert.equal(memoCalls.at(-1).version, env.version());
+  } finally {
+    env.restore();
+  }
+});
+
+guiTest("GUI init：周期数据缺失（valueColor 未定义）时 muted 节点不带 color: undefined 键", async () => {
+  const panel = sampleGuiPanel();
+  panel.usage.weekUsedPercent = null;
+  panel.usage.fiveHourUsedPercent = undefined;
+  const env = await setupGuiInit({ rpc: (_rpcId, method) => rpcOk(method === "status" ? panel : defaultGuiOutput(method)) });
+  try {
+    const view = { dark: true, reducedMotion: false, Memo: (_k, _v, build) => build(), Handler: (fn) => fn };
+    const node = env.registered.panels[0].render(view, { sessionId: "s" });
+    assert.ok(node && node.__ui === "col");
+    assert.ok(uiStrings(node).join("\n").includes("数据采集中"), "应走 mutedValue（valueColor 未定义）分支");
+    let checkedProps = 0;
+    let mutedText = null;
+    walkUi(node, (uiNode) => {
+      for (const arg of uiNode.args) {
+        if (arg && typeof arg === "object" && !Array.isArray(arg) && !arg.__ui) {
+          if (Object.prototype.hasOwnProperty.call(arg, "color")) {
+            checkedProps += 1;
+            assert.notEqual(arg.color, undefined, `${uiNode.__ui} 的 props 含显式 color: undefined`);
+          }
+        }
+      }
+      if (uiNode.__ui === "text" && uiNode.args[0] === "数据采集中" && uiNode.args[1] && uiNode.args[1].size === 13) {
+        mutedText = uiNode;
+      }
+    });
+    assert.ok(checkedProps > 0);
+    assert.ok(mutedText, "找不到 mutedValue 文本节点");
+    assert.ok(!Object.prototype.hasOwnProperty.call(mutedText.args[1], "color"), "mutedValue 节点不应带 color 键");
+  } finally {
+    env.restore();
+  }
+});
+
+guiTest("GUI init：dialog 关闭按钮调用 Dialog.Close 并强制刷新；onDismiss 也强制刷新", async () => {
+  const env = await setupGuiInit();
+  try {
+    const view = { dark: true, reducedMotion: false, Memo: (_k, _v, build) => build(), Handler: (fn) => fn };
+    const dialogNode = env.registered.dialogs[0].render(view, {});
+    const close = uiButtons(dialogNode).find((button) => button.text === "关闭");
+    assert.ok(close, "找不到关闭按钮");
+    env.events.length = 0;
+    close.onPress();
+    await env.harness.flush();
+    assert.deepEqual(env.events.filter((e) => e[0] === "DialogClose"), [["DialogClose"]]);
+    const statusAfterClose = env.events.filter((e) => e[0] === "rpc" && e[2] === "status").map((e) => e[3]);
+    assert.deepEqual(statusAfterClose, [{ force: true }]);
+    env.events.length = 0;
+    env.registered.dialogs[0].onDismiss();
+    await env.harness.flush();
+    assert.deepEqual(env.events.filter((e) => e[0] === "rpc" && e[2] === "status").map((e) => e[3]), [{ force: true }]);
+  } finally {
+    env.restore();
+  }
+});
+
+guiTest("GUI init：Disposing 回调调用 store.dispose，取消后台循环任务并停止后续 RPC", async () => {
+  const env = await setupGuiInit();
+  try {
+    assert.equal(env.harness.handles.length, 1);
+    const before = env.events.filter((e) => e[0] === "rpc").length;
+    for (const dispose of env.disposers) dispose("window-close");
+    assert.ok(env.harness.handles.every((h) => h.cancelled));
+    assert.equal(env.harness.cancelled.length, 1);
+    env.registered.dialogs[0].onDismiss();
+    await env.harness.flush();
+    assert.equal(env.events.filter((e) => e[0] === "rpc").length, before);
+  } finally {
+    env.restore();
+  }
+});
+
+// ───────────── GUI 静态卫生 / 清单 / 产物 ─────────────
+
+guiTest("GUI 静态：gui/*.js 只 require @opencode/plugin / @opencode/ui / ./ 相对模块，无 node:/src/定时器全局", () => {
+  const files = fs.readdirSync("gui").filter((name) => name.endsWith(".js"));
+  assert.ok(files.length >= 4, "gui/*.js 缺失");
+  for (const file of files) {
+    const text = fs.readFileSync(path.join("gui", file), "utf8");
+    assert.ok(!/\bimport\s+[\s\S]*?\bfrom\b/.test(text), `${file} 不应有 ESM import`);
+    for (const match of text.matchAll(/require\(\s*["']([^"']+)["']\s*\)/g)) {
+      const spec = match[1];
+      assert.ok(
+        spec === "@opencode/plugin" || spec === "@opencode/ui" || spec.startsWith("./"),
+        `${file} 非法 require: ${spec}`,
+      );
+      assert.ok(!spec.startsWith("node:") && !spec.startsWith("src/") && !spec.startsWith("../"), `${file} 越界 require: ${spec}`);
+    }
+    assert.ok(!/\bnode:[a-z]/.test(text), `${file} 引用 node:*`);
+    assert.ok(!/\b(setTimeout|setInterval|clearTimeout|clearInterval|process\.env|Buffer\.)\b/.test(text), `${file} 使用 Node/定时器全局`);
+  }
+});
+
+guiTest("GUI 静态：无 TODO/FIXME，gui/*.js 均可按 CommonJS 正文解析（new Function）", () => {
+  const files = fs.readdirSync("gui").filter((name) => name.endsWith(".js"));
+  for (const file of files) {
+    const text = fs.readFileSync(path.join("gui", file), "utf8");
+    assert.ok(!/\b(TODO|FIXME|XXX)\b/.test(text), `${file} 留有 TODO/FIXME`);
+    assert.doesNotThrow(() => new Function("require", "module", "exports", text), `${file} 不是合法 CJS`);
+  }
+});
+
+guiTest("GUI 静态：format/store/dashboard 导出与返回方法均被其他 gui 模块引用（无明显死导出）", () => {
+  const read = (file) => fs.readFileSync(path.join("gui", file), "utf8");
+  const formatSrc = read("format.js");
+  const exportBlock = /module\.exports = \{([\s\S]*?)\};/.exec(formatSrc)[1];
+  const formatNames = exportBlock
+    .split(",")
+    .map((name) => name.trim())
+    .filter(Boolean);
+  assert.ok(formatNames.length >= 10);
+  const formatConsumers = `${read("dashboard.js")}\n${read("store.js")}`;
+  for (const name of formatNames) {
+    assert.ok(new RegExp(`\\b${name}\\b`).test(formatConsumers), `format.${name} 未被引用`);
+  }
+  const storeSrc = read("store.js");
+  const returned = /return \{\n([\s\S]*?)\n  \};/.exec(storeSrc)?.[1] ?? "";
+  const storeKeys = returned
+    .split("\n")
+    .map((line) => line.trim().replace(/,$/, ""))
+    .filter(Boolean)
+    .map((line) => line.split(":")[0].trim());
+  assert.ok(storeKeys.includes("dispose") && storeKeys.includes("state"));
+  const storeConsumers = `${read("dashboard.js")}\n${read("init.js")}`;
+  for (const key of storeKeys) {
+    assert.ok(new RegExp(`store\\.${key}\\b`).test(storeConsumers), `store.${key} 未被引用`);
+  }
+  const dashboardExports = [.../module\.exports = \{([\s\S]*?)\};/.exec(read("dashboard.js"))[1].matchAll(/\b(\w+)\b/g)].map((m) => m[1]);
+  const initSrc = read("init.js");
+  for (const name of dashboardExports) assert.ok(new RegExp(`\\b${name}\\b`).test(initSrc), `dashboard.${name} 未被引用`);
+  assert.ok(/\bcreateStore\b/.test(read("init.js")), "store.createStore 未被引用");
+});
+
+guiTest("GUI 清单：gui/plugin.toml 通过 plugin.schema.json 校验且 version 与 package.json 一致", () => {
+  const schema = JSON.parse(fs.readFileSync("node_modules/@opencode/plugin/gui-experimental/plugin.schema.json", "utf8"));
+  const toml = fs.readFileSync("gui/plugin.toml", "utf8");
+  const fields = {};
+  for (const rawLine of toml.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const match = /^([a-z_]+)\s*=\s*(.*)$/.exec(line);
+    if (!match) continue;
+    const [, key, value] = match;
+    if (value.startsWith("[")) fields[key] = [...value.matchAll(/"([^"]*)"/g)].map((m) => m[1]);
+    else if (value.startsWith('"')) fields[key] = JSON.parse(value);
+    else fields[key] = value;
+  }
+  for (const key of Object.keys(fields)) {
+    assert.ok(key in schema.properties, `plugin.toml 未知字段 ${key}（additionalProperties=false）`);
+  }
+  for (const key of schema.required) assert.ok(key in fields, `plugin.toml 缺必需字段 ${key}`);
+  for (const key of ["id", "version", "contract", "entry", "app"]) {
+    if (fields[key] !== undefined) {
+      assert.match(fields[key], new RegExp(schema.properties[key].pattern), `${key} 不满足 schema pattern`);
+    }
+  }
+  const capEnum = schema.properties.capabilities.items.enum;
+  for (const capability of fields.capabilities || []) {
+    assert.ok(capEnum.includes(capability), `capability 非法: ${capability}`);
+  }
+  assert.deepEqual(fields.capabilities, ["server-write"]);
+  assert.equal(fields.id, "tokenplan");
+  assert.equal(fields.contract, "1.20");
+  const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+  assert.equal(fields.version, pkg.version);
+  assert.ok(fs.existsSync(path.join("gui", fields.entry || "init.js")), "plugin.toml entry 文件不存在");
+});
+
+guiTest("GUI 清单：package.json 指向 Psychoscript 插件，无旧 Vite/Electron 依赖与清单", () => {
+  const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+  assert.equal(pkg.version, "0.3.8");
+  assert.equal(pkg.exports["./gui-experimental"]?.default, "./gui/plugin.toml");
+  assert.ok(pkg.files.includes("gui"));
+  assert.ok(!pkg.files.includes("dist/gui-experimental.cjs"));
+  const allDeps = { ...pkg.dependencies, ...pkg.devDependencies, ...pkg.peerDependencies };
+  for (const banned of ["electron", "vite", "vite-plugin-solid"]) {
+    assert.ok(!(banned in allDeps), `残留依赖 ${banned}`);
+  }
+  assert.equal(pkg.devDependencies["@opencode/plugin"], "2.6.0");
+  assert.equal(pkg.peerDependencies["@opencode/plugin"], ">=2.6.0 <3");
+  for (const file of [
+    "gui/plugin.toml",
+    "gui/init.js",
+    "gui/store.js",
+    "gui/dashboard.js",
+    "gui/format.js",
+    "dist/server.js",
+    "dist/tui.js",
+  ]) {
+    assert.ok(fs.existsSync(file), `${file} 缺失`);
+  }
+});
+
+guiTest("GUI 产物：dist/gui-experimental.cjs 不存在，dist/tui.js 与 dist/server.js 含当前版本", () => {
+  const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+  assert.ok(!fs.existsSync("dist/gui-experimental.cjs"), "旧 GUI 预构建产物仍在");
+  for (const file of ["dist/tui.js", "dist/server.js"]) {
+    const text = fs.readFileSync(file, "utf8");
+    assert.ok(text.includes(`"${pkg.version}"`) || text.includes(`'${pkg.version}'`), `${file} 未注入版本 ${pkg.version}`);
+  }
+});

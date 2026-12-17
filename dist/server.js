@@ -8,7 +8,7 @@ var PLUGIN_ID = "@te-river/opencode-alibabatokenplan";
 var object = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: false });
 var output = { type: "object" };
 var QuotaRpc = {
-  id: `${PLUGIN_ID}.quota`,
+  id: "alibabatokenplan.quota",
   methods: {
     status: { input: object({ force: { type: "boolean" } }), output },
     detect: { input: object({}), output },
@@ -2210,7 +2210,7 @@ function toPanelData(merged, auth, fromCache) {
   if (fromCache) notices.push({ kind: "cache", text: "\u5B9E\u65F6\u989D\u5EA6\u83B7\u53D6\u5931\u8D25 \xB7 \u663E\u793A\u6700\u8FD1\u4E00\u6B21\u7F13\u5B58\u5FEB\u7167" });
   if (monthUsed !== null && credits.total === null) notices.push({ kind: "credits", text: "\u672A\u80FD\u786E\u5B9A\u5957\u9910\u603B\u70B9\u6570 \xB7 \u4EC5\u663E\u793A\u767E\u5206\u6BD4" });
   return {
-    version: "0.3.6",
+    version: "0.3.8",
     // 时间戳跟着数据走：实时取数 = 本轮 snapshot.fetchedAt；缓存回放 = 缓存里那条的抓取时刻（绝非标成「刚刚」）
     fetchedAt: merged.quota.fetchedAt || merged.updatedAt,
     fromCache,
@@ -2242,7 +2242,7 @@ function failedSnapshot(now) {
 function fallbackPanel() {
   const quota = failedSnapshot(/* @__PURE__ */ new Date());
   return {
-    version: "0.3.6",
+    version: "0.3.8",
     fetchedAt: quota.fetchedAt,
     fromCache: false,
     auth: { state: "none", source: null, storage: "none", recovery: { attemptedAt: null, ok: null } },
