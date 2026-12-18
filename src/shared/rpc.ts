@@ -12,6 +12,10 @@ export interface QuotaOffer {
   label: string;
   factor?: number;
   baseFactor?: number;
+  /** 现价串（官方文档 effective，如 `0.4x`）；缺省则不显示现价。 */
+  effective?: string;
+  /** 原价串（官方文档 regular / 叠加前基准，如 `1.0x`）；缺省则不显示原价。 */
+  regular?: string;
   window?: { start: string; end: string; tz: string };
   note?: string;
   links: string[];

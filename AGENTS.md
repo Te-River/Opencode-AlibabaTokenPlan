@@ -19,7 +19,8 @@ npm run build   # 删除 dist → Babel(solid JSX @opentui) → esbuild(tui/serv
 
 - `scripts/build.mjs` 先 `rmSync("dist")`，再 esbuild 产出 `dist/{tui,server}.js` 与 `dist/core.mjs`，最后校验 `dist/tui.js`、`dist/server.js`、`gui/plugin.toml`、`gui/init.js` 存在且 `gui/plugin.toml` 的 `version` 与 `package.json` 一致。
 - Desktop GUI 不再经过 Vite：旧的 `src/gui/**`、`vite.config.ts`、`dist/gui-experimental.cjs` 已删除。
-- `@opencode/plugin` 必须与目标 Desktop 版本一致（当前 **2.6.0**，Desktop 2.6.0；peer `>=2.6.0 <3`）。`package.json.overrides` 用于压平 `@opentui/*` 冲突，**不要删**，否则 `npm install` ERESOLVE。
+- `@opencode/plugin` 必须与目标 Desktop 版本一致（当前 **2.6.4**，Desktop 2.6.4；peer `>=2.6.0 <3`）。`package.json.overrides` 用于压平 `@opentui/*` 冲突，**不要删**，否则 `npm install` ERESOLVE。
+- Desktop 2.6.4 的 Psychoscript 规范只做增量（manifest contract 1.22：`entry`/`app` 支持 `.js|.jsx|.ts|.tsx`；capabilities 新增 `server-rpc`、`shaders`；新增 ui.canvas/chart/progressBar 等节点与服务）。本插件仍用 `contract = "1.20"` + `capabilities = ["server-write"]`（2.6.4 的 `Server.RpcAsync` 标注 `server-rpc`，但「Also satisfied by server-write」），Desktop 2.6.0–2.6.4 均可加载。
 - Node `>=22.5.0`。`electron` / `vite` / `vite-plugin-solid` 已不在 devDependencies。
 
 ## 测试
@@ -27,7 +28,7 @@ npm run build   # 删除 dist → Babel(solid JSX @opentui) → esbuild(tui/serv
 ```powershell
 npm run typecheck              # tsc --noEmit
 npm run build                  # 必须先 build：test 读 dist/core.mjs
-node scripts/test.mjs          # 153 条，自定义 runner + node:test assert，零网络/零宿主
+node scripts/test.mjs          # 157 条，自定义 runner + node:test assert，零网络/零宿主
 node scripts/smoke.mjs         # TUI 加载形状 + gui/plugin.toml 字段 + gui/init.js stub 加载/注册/首帧渲染
 npm run publish:check          # build + test + smoke + npm pack --dry-run
 ```
@@ -80,7 +81,7 @@ npm run publish:check          # build + test + smoke + npm pack --dry-run
 - `src/server/**`：server 插件 + 7 个 RPC handler + 30s 缓存/聚合。
 - `src/shared/rpc.ts`：server↔GUI 唯一契约（方法/入参/出参/events）。
 - `src/tui/**`：TUI 表面（侧栏/页脚/`/tokenplan`）。
-- `gui/**`：Desktop 表面（Psychoscript：Panel/Command/SettingsPage/Dialog），格式与 TUI 独立实现但字符规则一致（`█` 未用 / `▒` 周期 / `░` 已用，`Token` 全称，一位小数，周期负号）。
+- `gui/**`：Desktop 表面（Psychoscript：Panel/Command/SettingsPage/Dialog）；面板含套餐卡（套餐/剩余/到期/加购/Qwenwork）、月额度/近 7 天/近 5 小时三卡、模型折扣（官方顺序、窗口倒计时、现价/原价、来源链接）与授权；数据源时间与窗口倒计时固定北京时间 UTC+8（不依赖宿主时区）。格式与 TUI 独立实现但字符规则一致（`█` 未用 / `▒` 周期 / `░` 已用，`Token` 全称，一位小数，周期负号）。
 
 ## 文档
 

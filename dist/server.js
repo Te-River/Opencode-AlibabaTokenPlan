@@ -1561,6 +1561,54 @@ function periodCredits(usedPercent, totalCredits, samples) {
   return Math.round(totalCredits * usedPercent / 100);
 }
 
+// src/core/rules.ts
+var SH_OFFSET_MIN = 8 * 60;
+var DAY_MIN = 1440;
+function shanghaiMinutes(now = /* @__PURE__ */ new Date()) {
+  const shifted = new Date(now.getTime() + (now.getTimezoneOffset() + SH_OFFSET_MIN) * 6e4);
+  return shifted.getHours() * 60 + shifted.getMinutes() + shifted.getSeconds() / 60;
+}
+function parseHm(s) {
+  const [h, min] = s.split(":").map(Number);
+  return h * 60 + (min || 0);
+}
+function windowState(rule, now = /* @__PURE__ */ new Date()) {
+  const start = parseHm(rule.start);
+  const end = parseHm(rule.end);
+  const m = shanghaiMinutes(now);
+  const wraps = start > end;
+  const active = wraps ? m >= start || m < end : m >= start && m < end;
+  let toNext;
+  let kind;
+  if (active) {
+    toNext = wraps ? m >= start ? end + DAY_MIN - m : end - m : end - m;
+    kind = "end";
+  } else {
+    toNext = m < start ? start - m : start + DAY_MIN - m;
+    kind = "start";
+  }
+  return {
+    active,
+    minutesToNextBoundary: Math.max(0, Math.round(toNext)),
+    boundaryKind: kind,
+    nextBoundaryAtMs: now.getTime() + toNext * 6e4,
+    nextBoundaryAt: shanghaiISO(now.getTime() + toNext * 6e4)
+  };
+}
+function shanghaiISO(ms) {
+  const d = new Date(ms + SH_OFFSET_MIN * 6e4);
+  const p = (n, w = 2) => String(n).padStart(w, "0");
+  return d.getUTCFullYear() + "-" + p(d.getUTCMonth() + 1) + "-" + p(d.getUTCDate()) + "T" + p(d.getUTCHours()) + ":" + p(d.getUTCMinutes()) + ":" + p(d.getUTCSeconds()) + "." + p(d.getUTCMilliseconds(), 3) + "+08:00";
+}
+
+// src/core/text.ts
+function fmtFactor(f) {
+  if (f === void 0 || !Number.isFinite(f)) return void 0;
+  let s = f.toFixed(2);
+  s = s.replace(/0+$/, "").replace(/\.$/, ".0");
+  return s + "x";
+}
+
 // src/core/bailian-snapshot.ts
 var CREDITS_PER_YUAN = 250;
 var BAILIAN_SNAPSHOT_AT = "2026-08-30";
@@ -1644,46 +1692,6 @@ function mergeOffers(all) {
   return list;
 }
 
-// src/core/rules.ts
-var SH_OFFSET_MIN = 8 * 60;
-var DAY_MIN = 1440;
-function shanghaiMinutes(now = /* @__PURE__ */ new Date()) {
-  const shifted = new Date(now.getTime() + (now.getTimezoneOffset() + SH_OFFSET_MIN) * 6e4);
-  return shifted.getHours() * 60 + shifted.getMinutes() + shifted.getSeconds() / 60;
-}
-function parseHm(s) {
-  const [h, min] = s.split(":").map(Number);
-  return h * 60 + (min || 0);
-}
-function windowState(rule, now = /* @__PURE__ */ new Date()) {
-  const start = parseHm(rule.start);
-  const end = parseHm(rule.end);
-  const m = shanghaiMinutes(now);
-  const wraps = start > end;
-  const active = wraps ? m >= start || m < end : m >= start && m < end;
-  let toNext;
-  let kind;
-  if (active) {
-    toNext = wraps ? m >= start ? end + DAY_MIN - m : end - m : end - m;
-    kind = "end";
-  } else {
-    toNext = m < start ? start - m : start + DAY_MIN - m;
-    kind = "start";
-  }
-  return {
-    active,
-    minutesToNextBoundary: Math.max(0, Math.round(toNext)),
-    boundaryKind: kind,
-    nextBoundaryAtMs: now.getTime() + toNext * 6e4,
-    nextBoundaryAt: shanghaiISO(now.getTime() + toNext * 6e4)
-  };
-}
-function shanghaiISO(ms) {
-  const d = new Date(ms + SH_OFFSET_MIN * 6e4);
-  const p = (n, w = 2) => String(n).padStart(w, "0");
-  return d.getUTCFullYear() + "-" + p(d.getUTCMonth() + 1) + "-" + p(d.getUTCDate()) + "T" + p(d.getUTCHours()) + ":" + p(d.getUTCMinutes()) + ":" + p(d.getUTCSeconds()) + "." + p(d.getUTCMilliseconds(), 3) + "+08:00";
-}
-
 // src/core/status.ts
 import * as path3 from "node:path";
 import * as os2 from "node:os";
@@ -1734,8 +1742,8 @@ function buildWindows(offers, now) {
       for (const m of r.models) {
         models.push({
           model: m,
-          regular: fmtFactor(r.baseFactor),
-          effective: fmtFactor(r.factor),
+          regular: fmtFactor2(r.baseFactor),
+          effective: fmtFactor2(r.factor),
           badge: r.label,
           origins: r.origins,
           links: r.links
@@ -1764,7 +1772,7 @@ function buildWindows(offers, now) {
   out.sort((a, b) => Number(b.id.startsWith("offpeak")) - Number(a.id.startsWith("offpeak")) || a.start.localeCompare(b.start));
   return out;
 }
-function fmtFactor(f) {
+function fmtFactor2(f) {
   if (f === void 0 || !Number.isFinite(f)) return void 0;
   let s = f.toFixed(2);
   s = s.replace(/0+$/, "").replace(/\.$/, ".0");
@@ -2187,6 +2195,28 @@ function toPanelData(merged, auth, fromCache) {
     resetTime: merged.quota.window?.resetTime ?? null,
     resetAtMs: merged.quota.window?.resetAtMs ?? null
   };
+  const windowModels = /* @__PURE__ */ new Map();
+  for (const window of merged.discount.windows) {
+    for (const model of window.models) {
+      const key = `${window.start}\0${window.end}\0${window.tz}\0${model.model}`;
+      const list = windowModels.get(key);
+      if (list) list.push(model);
+      else windowModels.set(key, [model]);
+    }
+  }
+  const priceFields = (rule, model) => {
+    if (!rule.window) return {};
+    const candidates = windowModels.get(
+      `${rule.window.start}\0${rule.window.end}\0${rule.window.tz}\0${model}`
+    );
+    if (!candidates || candidates.length === 0) return {};
+    const expected = fmtFactor(rule.factor);
+    const matched = expected !== void 0 && candidates.find((entry) => entry.effective === expected) || candidates[0];
+    return {
+      ...matched.effective ? { effective: matched.effective } : {},
+      ...matched.regular ? { regular: matched.regular } : {}
+    };
+  };
   const offers = sortByOfficialOrder(
     merged.discount.offers.filter((rule) => rule.factor !== void 0).flatMap(
       (rule) => rule.models.map((model) => ({
@@ -2195,6 +2225,7 @@ function toPanelData(merged, auth, fromCache) {
         ...rule.factor !== void 0 ? { factor: rule.factor } : {},
         ...rule.baseFactor !== void 0 ? { baseFactor: rule.baseFactor } : {},
         ...rule.window ? { window: rule.window } : {},
+        ...priceFields(rule, model),
         ...rule.note ? { note: rule.note } : {},
         links: rule.links
       }))
@@ -2210,7 +2241,7 @@ function toPanelData(merged, auth, fromCache) {
   if (fromCache) notices.push({ kind: "cache", text: "\u5B9E\u65F6\u989D\u5EA6\u83B7\u53D6\u5931\u8D25 \xB7 \u663E\u793A\u6700\u8FD1\u4E00\u6B21\u7F13\u5B58\u5FEB\u7167" });
   if (monthUsed !== null && credits.total === null) notices.push({ kind: "credits", text: "\u672A\u80FD\u786E\u5B9A\u5957\u9910\u603B\u70B9\u6570 \xB7 \u4EC5\u663E\u793A\u767E\u5206\u6BD4" });
   return {
-    version: "0.3.8",
+    version: "0.3.9",
     // 时间戳跟着数据走：实时取数 = 本轮 snapshot.fetchedAt；缓存回放 = 缓存里那条的抓取时刻（绝非标成「刚刚」）
     fetchedAt: merged.quota.fetchedAt || merged.updatedAt,
     fromCache,
@@ -2242,7 +2273,7 @@ function failedSnapshot(now) {
 function fallbackPanel() {
   const quota = failedSnapshot(/* @__PURE__ */ new Date());
   return {
-    version: "0.3.8",
+    version: "0.3.9",
     fetchedAt: quota.fetchedAt,
     fromCache: false,
     auth: { state: "none", source: null, storage: "none", recovery: { attemptedAt: null, ok: null } },

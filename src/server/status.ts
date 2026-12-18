@@ -8,12 +8,14 @@ declare const __ATP_VERSION__: string;
 import { fetchQuota } from "../core/quota/fetch";
 import { fetchPersonalPlanOffers, planTotalCredits, type PersonalPlanOffers } from "../core/discount-doc";
 import { computeCredits, periodCredits, sortByOfficialOrder } from "../core/offer-order";
+import { fmtFactor } from "../core/text";
 import { buildMergedStatus, type TokenPlanStatus } from "../core/status-model";
 import { readQuotaCache, writeQuotaCache } from "../core/quota-cache";
 import { fetchUsageSeries, type UsageSeries } from "../core/usage-series";
 import { alignToGeneration, generationSample, periodUsage, readUsageHistory, recordUsageSample } from "../core/usage-history";
 import { credentialSource, credentialStorage, credentialRecoveryInfo, probeCredential, type CredentialState } from "../core/quota/credentials";
 import type { QuotaSnapshot } from "../core/quota/types";
+import type { OfferRule, WindowView } from "../core/types";
 import type { QuotaOffer, QuotaPanelData, QuotaUsage } from "../shared/rpc";
 
 // 5s：只压掉「多窗口同一时刻各发一次」的风暴；30s 会让 GUI 拿到比 TUI 旧一代的数据。
@@ -140,6 +142,31 @@ function toPanelData(merged: TokenPlanStatus, auth: QuotaPanelData["auth"], from
     resetAtMs: merged.quota.window?.resetAtMs ?? null,
   };
 
+  // 现价/原价串来自真实时窗视图（WindowView.models 的 effective/regular，fmtFactor 口径）；
+  // 同窗口 + 模型可能有多条叠加规则，优先按本规则的 factor 精确匹配；缺匹配/缺字段就不填。
+  const windowModels = new Map<string, WindowView["models"]>();
+  for (const window of merged.discount.windows) {
+    for (const model of window.models) {
+      const key = `${window.start}\u0000${window.end}\u0000${window.tz}\u0000${model.model}`;
+      const list = windowModels.get(key);
+      if (list) list.push(model);
+      else windowModels.set(key, [model]);
+    }
+  }
+  const priceFields = (rule: OfferRule, model: string): Pick<QuotaOffer, "effective" | "regular"> => {
+    if (!rule.window) return {};
+    const candidates = windowModels.get(
+      `${rule.window.start}\u0000${rule.window.end}\u0000${rule.window.tz}\u0000${model}`,
+    );
+    if (!candidates || candidates.length === 0) return {};
+    const expected = fmtFactor(rule.factor);
+    const matched = (expected !== undefined && candidates.find((entry) => entry.effective === expected)) || candidates[0];
+    return {
+      ...(matched.effective ? { effective: matched.effective } : {}),
+      ...(matched.regular ? { regular: matched.regular } : {}),
+    };
+  };
+
   // 官方文档表序在这里定稿：GUI 拿到的数组顺序就是最终顺序，不再自己按折数重排。
   const offers: QuotaOffer[] = sortByOfficialOrder(
     merged.discount.offers
@@ -151,6 +178,7 @@ function toPanelData(merged: TokenPlanStatus, auth: QuotaPanelData["auth"], from
           ...(rule.factor !== undefined ? { factor: rule.factor } : {}),
           ...(rule.baseFactor !== undefined ? { baseFactor: rule.baseFactor } : {}),
           ...(rule.window ? { window: rule.window } : {}),
+          ...priceFields(rule, model),
           ...(rule.note ? { note: rule.note } : {}),
           links: rule.links,
         })),

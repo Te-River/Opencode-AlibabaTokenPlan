@@ -98,6 +98,68 @@ function metricCard(opts) {
   return ui.col(CARD, { grow: 1, minW: 240 }, children);
 }
 
+/** 套餐 / 剩余 / 到期 / 加购 / Qwenwork 行（对齐 TUI quotaRows；空字段不渲染）。 */
+function planRows(quota) {
+  const rows = [];
+  const plan = quota.plan;
+  if (plan) {
+    const status = plan.status !== null && plan.status !== undefined ? plan.status : "—";
+    rows.push({ label: "套餐", value: [status, plan.specCode || ""].filter(Boolean).join(" · ") });
+    if (plan.remainingDays !== null && plan.remainingDays !== undefined) {
+      rows.push({ label: "剩余", value: `${plan.remainingDays} 天${plan.endTime ? ` · 到期 ${plan.endTime}` : ""}` });
+    } else if (plan.endTime) {
+      rows.push({ label: "到期", value: plan.endTime });
+    }
+  }
+  const addon = quota.addon;
+  if (addon) {
+    rows.push({
+      label: "加购",
+      value: "error" in addon
+        ? addon.error
+        : [
+            `${fmt.credits(addon.remainingCredits)} / ${fmt.credits(addon.totalCredits)} credits`,
+            addon.usedPercent === null || addon.usedPercent === undefined ? "" : `已用 ${fmt.percent(addon.usedPercent)}`,
+            addon.activeCount === null || addon.activeCount === undefined ? "" : `${addon.activeCount} 个在效`,
+          ]
+            .filter(Boolean)
+            .join(" · "),
+    });
+  }
+  const qwenwork = quota.qwenwork;
+  if (qwenwork) {
+    rows.push({
+      label: "Qwenwork",
+      value: "error" in qwenwork ? qwenwork.error : `${fmt.credits(qwenwork.credits)} credits`,
+    });
+  }
+  return rows;
+}
+
+/** 套餐信息卡（放在三张指标卡之前）：仅当配额成功且至少有一行时渲染。 */
+function planCard(data) {
+  if (!data || !data.quota || !data.quota.ok) return null;
+  const rows = planRows(data.quota);
+  if (rows.length === 0) return null;
+  return ui.col(
+    CARD,
+    rows.map((row) =>
+      ui.row({ align: "start", justify: "between", gap: 8, minW: 0 }, [
+        ui.text(row.label, { size: 12, color: "text-weak", noWrap: true }),
+        ui.text(row.value, {
+          size: 12,
+          color: "text-base",
+          grow: 1,
+          shrink: true,
+          minW: 0,
+          wrap: true,
+          textAlign: "end",
+        }),
+      ]),
+    ),
+  );
+}
+
 function usageCards(store) {
   const data = store.state.data;
   if (!data) return emptyCard("加载中…");
@@ -238,7 +300,16 @@ function discountSection(store, system) {
           }),
         ];
         if (offer.factor !== undefined) rowChildren.push(ui.pill({ text: fmt.discountFolds(offer.factor) }));
-        if (offer.baseFactor !== undefined && offer.baseFactor !== offer.factor) {
+        const prices = [
+          offer.effective ? `现价 ${offer.effective}` : "",
+          offer.regular ? `原价 ${offer.regular}` : "",
+        ]
+          .filter(Boolean)
+          .join(" / ");
+        if (prices) {
+          rowChildren.push(ui.text(prices, { size: 11, color: "text-weaker", noWrap: true }));
+        } else if (offer.baseFactor !== undefined && offer.baseFactor !== offer.factor) {
+          // 旧 DTO（无 effective/regular）回退到折数写法；新字段存在时不重复显示原价。
           rowChildren.push(ui.text(`原 ${fmt.discountFolds(offer.baseFactor)}`, { size: 11, color: "text-weaker", noWrap: true }));
         }
         return ui.row({ align: "center", gap: 8, minW: 0 }, rowChildren);
@@ -487,6 +558,8 @@ function buildDashboard(store, editor, system, mode) {
       ]),
     );
   }
+  const plan = planCard(state.data);
+  if (plan) children.push(plan);
   children.push(usageCards(store));
   children.push(discountSection(store, system));
   if (state.data) children.push(authorizationPanel(store, editor, true));

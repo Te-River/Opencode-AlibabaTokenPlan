@@ -91,6 +91,12 @@ function grouped(value) {
   return Math.round(value).toLocaleString("zh-CN");
 }
 
+/** 点数（取整 + 千分位，与 TUI `credits` 一致，如 `2,400`）；非法值 → `—`。 */
+function credits(value) {
+  if (value === null || value === undefined || !Number.isFinite(value)) return DASH;
+  return grouped(value);
+}
+
 /** 消耗点数：负号 + 千分位、无「点」字（`-4,292`；0 也照实写 `-0`）；非法值 → ""。 */
 function consumedCredits(value) {
   if (value === null || value === undefined || !Number.isFinite(value)) return "";
@@ -133,14 +139,14 @@ function discountFolds(factor) {
   return `${Number((factor * 10).toFixed(1))} 折`;
 }
 
-/** ISO 时间 → 本地 `HH:MM:SS`；非法值 → `—`。 */
+/** ISO 时间 → 北京时间 `HH:MM:SS`（固定 UTC+8，不依赖宿主时区；Psychoscript 宿主的本地时区 getter 为 UTC）；非法值 → `—`。 */
 function clockText(iso) {
   if (!iso) return DASH;
   const at = Date.parse(iso);
   if (Number.isNaN(at)) return DASH;
-  const date = new Date(at);
+  const shifted = new Date(at + SHANGHAI_OFFSET_MIN * MINUTE_MS);
   const pad = (n) => String(n).padStart(2, "0");
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  return `${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())}`;
 }
 
 /** 凭证存储位置文案（授权成功 toast 用）。 */
@@ -190,6 +196,7 @@ module.exports = {
   consumedPercent,
   barSegments,
   segmentedBar,
+  credits,
   consumedCredits,
   creditsPair,
   tokenTotal,

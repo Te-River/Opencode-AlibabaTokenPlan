@@ -786,6 +786,16 @@ test("server 一帧：月额度 / 周期 / 点数同代；5s 内命中缓存整�
       "deepseek-v4.1-flash-1017",
     ]);
     assert.deepEqual(first.offers.map((offer) => offer.factor), [0.08, 0.4, 0.4, 0.5, 0.5, 0.5, 0.5]);
+    // 现价/原价从 windows[].models 匹配：预览叠加规则带 regular，普通夜间规则只有 effective
+    const previewOffer = first.offers.find((offer) => offer.model === "qwen4-max-preview");
+    assert.equal(previewOffer.effective, "0.08x");
+    assert.equal(previewOffer.regular, "0.2x");
+    const nightOffer = first.offers.find((offer) => offer.model === "qwen3.8-max");
+    assert.equal(nightOffer.effective, "0.4x");
+    assert.equal("regular" in nightOffer, false);
+    const deepseekOffer = first.offers.find((offer) => offer.model === "deepseek-v4-pro-0813");
+    assert.equal(deepseekOffer.effective, "0.5x");
+    assert.equal("regular" in deepseekOffer, false);
     // 另一进程写入更新的样本（30%）不得混进这一帧
     recordUsageSample({ at: clock + 2_000, usedPercent: 30, remainingPercent: 70 });
     monthUsed = 8.3;
@@ -2201,7 +2211,7 @@ async function advanceWait(harness, seconds) {
 
 function sampleGuiPanel() {
   return {
-    version: "0.3.8",
+    version: "0.3.9",
     fetchedAt: new Date(2026, 0, 2, 3, 4, 5).toISOString(),
     fromCache: false,
     auth: { state: "none", source: null, storage: "none", recovery: { attemptedAt: null, ok: null } },
@@ -2429,14 +2439,46 @@ guiTest("GUI format：shortDuration 与 core fmtShortDur 同规则（秒/分/时
   assert.equal(shortDuration(90_000_000), "1d1h");
 });
 
-guiTest("GUI format：clockText 本地 HH:MM:SS 与非法值", () => {
+guiTest("GUI format：clockText 固定北京时间 HH:MM:SS 与非法值", () => {
   const { clockText } = guiFormat;
-  const local = new Date(2026, 0, 2, 3, 4, 5);
-  assert.equal(clockText(local.toISOString()), "03:04:05");
+  assert.equal(clockText("2026-12-18T10:14:09.000Z"), "18:14:09");
+  assert.equal(clockText("2026-12-18T16:30:00.000Z"), "00:30:00");
   assert.equal(clockText("not-a-date"), "—");
   assert.equal(clockText(""), "—");
   assert.equal(clockText(null), "—");
   assert.equal(clockText(undefined), "—");
+  // 与宿主本地时区无关：模拟本地 getter 偏移 5 小时的宿主，输出仍是固定 UTC+8
+  class ShiftedDate extends Date {
+    getHours() {
+      return (this.getUTCHours() + 5) % 24;
+    }
+    getMinutes() {
+      return this.getUTCMinutes();
+    }
+    getSeconds() {
+      return this.getUTCSeconds();
+    }
+  }
+  const mod = { exports: {} };
+  new Function("require", "module", "exports", "Date", fs.readFileSync("gui/format.js", "utf8"))(
+    () => {
+      throw new Error("unexpected require");
+    },
+    mod,
+    mod.exports,
+    ShiftedDate,
+  );
+  assert.equal(mod.exports.clockText("2026-12-18T10:14:09.000Z"), "18:14:09");
+  assert.equal(mod.exports.clockText("2026-12-18T16:30:00.000Z"), "00:30:00");
+});
+
+guiTest("GUI format：credits 取整 + 千分位（与 TUI 一致）与非法值", () => {
+  const { credits } = guiFormat;
+  assert.equal(credits(2400.6), "2,401");
+  assert.equal(credits(45000), "45,000");
+  assert.equal(credits(0), "0");
+  assert.equal(credits(-12.4), "-12");
+  for (const bad of [null, undefined, Number.NaN]) assert.equal(credits(bad), "—");
 });
 
 guiTest("GUI format：storageLabel dpapi / session / 其他", () => {
@@ -2629,7 +2671,7 @@ guiTest("GUI store：refresh 进行中重入被忽略（不并发、不提前清
     first.resolve(rpcOk(sampleGuiPanel()));
     pending = null;
     await env.harness.flush();
-    assert.equal(env.store.state.data.version, "0.3.8");
+    assert.equal(env.store.state.data.version, "0.3.9");
     assert.equal(env.store.state.refreshing, false);
 
     const second = deferred();
@@ -3341,7 +3383,7 @@ guiTest("GUI init：面板/设置页/dialog 渲染同步返回 ui 节点，Memo 
     assert.equal(memoCalls[0].version, env.version());
     assert.ok(memoCalls[0].version >= 1);
     const panelText = uiStrings(panelNode).join("\n");
-    for (const expected of ["Token Plan", "v0.3.8", "月额度", "近 7 天", "近 5 小时", "模型折扣", "授权"]) {
+    for (const expected of ["Token Plan", "v0.3.9", "套餐", "月额度", "近 7 天", "近 5 小时", "模型折扣", "授权"]) {
       assert.ok(panelText.includes(expected), `面板缺少文案 ${expected}`);
     }
     assert.ok(panelText.includes("≈32,655/45,000"), "credits.exact=false 应带 ≈");
@@ -3400,6 +3442,160 @@ guiTest("GUI init：周期数据缺失（valueColor 未定义）时 muted 节点
     assert.ok(checkedProps > 0);
     assert.ok(mutedText, "找不到 mutedValue 文本节点");
     assert.ok(!Object.prototype.hasOwnProperty.call(mutedText.args[1], "color"), "mutedValue 节点不应带 color 键");
+  } finally {
+    env.restore();
+  }
+});
+
+guiTest("GUI init：套餐卡渲染 套餐/剩余/到期/加购/Qwenwork（对齐 TUI），位于三张指标卡之前", async () => {
+  const panel = sampleGuiPanel();
+  panel.quota.plan = { status: "VALID", specCode: "essential", remainingDays: 286, endTime: "2026-09-30 00:00:00", endAtMs: 1 };
+  panel.quota.addon = { totalCredits: 5000, remainingCredits: 2400.6, usedPercent: 52, activeCount: 2 };
+  panel.quota.qwenwork = { credits: 42.6 };
+  const env = await setupGuiInit({ rpc: (_rpcId, method) => rpcOk(method === "status" ? panel : defaultGuiOutput(method)) });
+  try {
+    const view = { dark: true, reducedMotion: false, Memo: (_k, _v, build) => build(), Handler: (fn) => fn };
+    const node = env.registered.panels[0].render(view, { sessionId: "s" });
+    const strings = uiStrings(node);
+    for (const expected of [
+      "套餐",
+      "VALID · essential",
+      "剩余",
+      "286 天 · 到期 2026-09-30 00:00:00",
+      "加购",
+      "2,401 / 5,000 credits · 已用 52.0% · 2 个在效",
+      "Qwenwork",
+      "43 credits",
+    ]) {
+      assert.ok(strings.includes(expected), `面板缺少文案 ${expected}`);
+    }
+    assert.ok(strings.indexOf("套餐") < strings.indexOf("月额度"), "套餐卡应在三张指标卡之前");
+    assert.ok(!/null|undefined|NaN/.test(strings.join("\n")));
+  } finally {
+    env.restore();
+  }
+});
+
+guiTest("GUI init：套餐卡空字段省略、错误串透传；无套餐数据时不渲染", async () => {
+  const view = { dark: true, reducedMotion: false, Memo: (_k, _v, build) => build(), Handler: (fn) => fn };
+  const renderWith = async (mutate) => {
+    const panel = sampleGuiPanel();
+    mutate(panel.quota);
+    const env = await setupGuiInit({ rpc: (_rpcId, method) => rpcOk(method === "status" ? panel : defaultGuiOutput(method)) });
+    try {
+      return uiStrings(env.registered.panels[0].render(view, { sessionId: "s" }));
+    } finally {
+      env.restore();
+    }
+  };
+
+  // 无 remainingDays → 到期行；状态 null → —；加购可选字段为 null 省略；Qwenwork 错误串
+  const partial = await renderWith((quota) => {
+    quota.plan = { status: null, specCode: null, remainingDays: null, endTime: "2026-12-31 00:00:00", endAtMs: null };
+    quota.addon = { totalCredits: null, remainingCredits: null, usedPercent: null, activeCount: null };
+    quota.qwenwork = { error: "qwenwork 接口失败" };
+  });
+  for (const expected of ["套餐", "—", "到期", "2026-12-31 00:00:00", "加购", "— / — credits", "Qwenwork", "qwenwork 接口失败"]) {
+    assert.ok(partial.includes(expected), `缺少文案 ${expected}`);
+  }
+  assert.ok(!partial.includes("剩余") && !partial.some((s) => s.includes("已用")) && !partial.some((s) => s.includes("个在效")));
+
+  // 加购错误串 + Qwenwork credits 缺失 → — credits
+  const errored = await renderWith((quota) => {
+    quota.plan = null;
+    quota.addon = { error: "加购接口失败" };
+    quota.qwenwork = { credits: null };
+  });
+  for (const expected of ["加购", "加购接口失败", "Qwenwork", "— credits"]) assert.ok(errored.includes(expected), `缺少文案 ${expected}`);
+  assert.ok(!errored.includes("套餐") && !errored.includes("到期"));
+
+  // 三块都缺失 → 不渲染套餐卡
+  const empty = await renderWith((quota) => {
+    quota.plan = null;
+    quota.addon = null;
+    quota.qwenwork = null;
+  });
+  assert.ok(!empty.includes("套餐") && !empty.includes("加购") && !empty.includes("Qwenwork"));
+
+  // 有 remainingDays 无 endTime → 「N 天」不带「到期」
+  const noEnd = await renderWith((quota) => {
+    quota.plan = { status: "VALID", specCode: "essential", remainingDays: 10, endTime: null };
+    quota.addon = null;
+    quota.qwenwork = null;
+  });
+  assert.ok(noEnd.includes("10 天") && !noEnd.includes("到期"), "无 endTime 时剩余行不应带 到期");
+
+  // quota.ok=false → 即使 plan/addon/qwenwork 有数据也不渲染套餐卡
+  const failed = await renderWith((quota) => {
+    quota.ok = false;
+    quota.plan = { status: "VALID", specCode: "essential", remainingDays: 10, endTime: "2026-12-31 00:00:00" };
+    quota.addon = { totalCredits: 100, remainingCredits: 50, usedPercent: 50, activeCount: 1 };
+    quota.qwenwork = { credits: 5 };
+  });
+  assert.ok(
+    !failed.includes("套餐") && !failed.includes("剩余") && !failed.includes("到期") && !failed.includes("加购") && !failed.includes("Qwenwork"),
+    "quota.ok=false 时不得渲染套餐卡",
+  );
+});
+
+guiTest("GUI init：折扣行显示现价/原价（effective/regular），缺失回退 原 X 折且不重复", async () => {
+  const panel = sampleGuiPanel();
+  const windowSpec = { start: "22:00", end: "08:00", tz: "Asia/Shanghai" };
+  panel.offers = [
+    {
+      model: "qwen4-max-preview",
+      label: "Token Plan 预览二折 · 夜间再四折",
+      factor: 0.08,
+      baseFactor: 0.2,
+      effective: "0.08x",
+      regular: "0.2x",
+      window: windowSpec,
+      note: "官方文档",
+      links: [],
+    },
+    {
+      model: "qwen3.8-max",
+      label: "Token Plan 夜间四折",
+      factor: 0.4,
+      effective: "0.4x",
+      window: windowSpec,
+      note: "官方文档",
+      links: [],
+    },
+    {
+      model: "legacy-model",
+      label: "Token Plan 夜间五折",
+      factor: 0.5,
+      baseFactor: 0.8,
+      window: windowSpec,
+      note: "官方文档",
+      links: [],
+    },
+    {
+      model: "regular-only",
+      label: "Token Plan 夜间六折",
+      factor: 0.6,
+      regular: "1.0x",
+      window: windowSpec,
+      note: "官方文档",
+      links: [],
+    },
+  ];
+  const env = await setupGuiInit({ rpc: (_rpcId, method) => rpcOk(method === "status" ? panel : defaultGuiOutput(method)) });
+  try {
+    const view = { dark: true, reducedMotion: false, Memo: (_k, _v, build) => build(), Handler: (fn) => fn };
+    const node = env.registered.panels[0].render(view, { sessionId: "s" });
+    const strings = uiStrings(node);
+    assert.ok(strings.includes("现价 0.08x / 原价 0.2x"));
+    assert.ok(strings.includes("现价 0.4x"));
+    assert.ok(strings.includes("原价 1.0x"));
+    assert.ok(strings.includes("原 8 折"), "无 effective/regular 时应回退 原 X 折");
+    assert.ok(!strings.includes("原 2 折"), "新字段存在时不得重复显示 baseFactor 原价");
+    const pills = [];
+    walkUi(node, (uiNode) => {
+      if (uiNode.__ui === "pill") pills.push(uiNode.args[0].text);
+    });
+    for (const fold of ["0.8 折", "4 折", "5 折", "6 折"]) assert.ok(pills.includes(fold), `缺少折数 pill ${fold}`);
   } finally {
     env.restore();
   }
@@ -3541,7 +3737,7 @@ guiTest("GUI 清单：gui/plugin.toml 通过 plugin.schema.json 校验且 versio
 
 guiTest("GUI 清单：package.json 指向 Psychoscript 插件，无旧 Vite/Electron 依赖与清单", () => {
   const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-  assert.equal(pkg.version, "0.3.8");
+  assert.equal(pkg.version, "0.3.9");
   assert.equal(pkg.exports["./gui-experimental"]?.default, "./gui/plugin.toml");
   assert.ok(pkg.files.includes("gui"));
   assert.ok(!pkg.files.includes("dist/gui-experimental.cjs"));
@@ -3549,7 +3745,7 @@ guiTest("GUI 清单：package.json 指向 Psychoscript 插件，无旧 Vite/Elec
   for (const banned of ["electron", "vite", "vite-plugin-solid"]) {
     assert.ok(!(banned in allDeps), `残留依赖 ${banned}`);
   }
-  assert.equal(pkg.devDependencies["@opencode/plugin"], "2.6.0");
+  assert.equal(pkg.devDependencies["@opencode/plugin"], "2.6.4");
   assert.equal(pkg.peerDependencies["@opencode/plugin"], ">=2.6.0 <3");
   for (const file of [
     "gui/plugin.toml",

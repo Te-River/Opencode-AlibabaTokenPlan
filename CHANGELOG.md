@@ -3,6 +3,20 @@
 All notable changes to this project will be documented in this file.
 格式参照 https://keepachangelog.com/zh-CN/1.1.0/
 
+## [0.3.9] - 2026-12-18
+
+### Added
+- Desktop 面板补齐 TUI `/tokenplan` 已有信息：新增「套餐」卡（套餐 `状态 · 规格`、剩余天数 / 到期时间、加购 `credits` + `已用 %` + `N 个在效`、Qwenwork `credits`；错误串透传，空字段省略），位于三张用量指标卡之前
+- 模型折扣行新增 `现价 / 原价`（`现价 0.08x / 原价 0.2x`，与 TUI 同口径）；`src/shared/rpc.ts` 的 `QuotaOffer` 增加可选 `effective`/`regular` 字符串，server `toPanelData()` 从时窗模型的 `effective/regular` 匹配填充（缺匹配不填；新字段存在时不再重复显示 `原 X 折` 回退）
+- 新增 GUI `credits()` 格式化（取整 + 千分位，与 TUI 一致）
+
+### Fixed
+- Desktop 面板数据源时间改为固定北京时间（UTC+8）：Psychoscript 宿主的本地时区 getter 返回 UTC，此前本地 18:14 会显示成 10:14；`clockText` 现与窗口倒计时同口径，不依赖宿主时区
+
+### Changed
+- 版本 0.3.9（`package.json` / `package-lock.json` / `gui/plugin.toml`）；测试 157 条
+- 对齐 OpenCode Desktop **2.6.4**（`@opencode/plugin` devDependency → 2.6.4）：2.6.4 的 Psychoscript 规范仅增量（manifest contract 1.22：`entry`/`app` 支持 `.js/.jsx/.ts/.tsx`、capabilities 新增 `server-rpc`/`shaders`、新增 `ui.canvas`/`ui.chart`/`ui.progressBar` 等节点）；本插件仍 `contract = "1.20"` + `capabilities = ["server-write"]`（2.6.4 的 `Server.RpcAsync` 标注 `server-rpc` 且「Also satisfied by server-write」），Desktop 2.6.0–2.6.4 均可加载
+
 ## [0.3.8] - 2026-12-17
 
 ### Changed
