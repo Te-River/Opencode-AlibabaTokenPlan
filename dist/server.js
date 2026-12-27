@@ -2199,17 +2199,22 @@ function generationSample(snapshot, now) {
   return { at: Number.isFinite(at) ? at : now.getTime(), usedPercent: window.usedPercent, remainingPercent: window.remainingPercent };
 }
 function periodUsage(history, nowMs, windowMs) {
-  const sinceMs = nowMs - windowMs;
-  const inWindow = history.filter((s) => s.at >= sinceMs && s.at <= nowMs);
+  const windowStart = nowMs - windowMs;
+  const inWindow = history.filter((s) => s.at >= windowStart && s.at <= nowMs);
   if (inWindow.length === 0) return { usedPercent: 0, since: null, samples: 0, startUsedPercent: null };
-  let first = inWindow[0];
-  let last = inWindow[0];
+  let latest = inWindow[0];
+  let earliestInWindow = inWindow[0];
   for (const s of inWindow) {
-    if (s.at < first.at) first = s;
-    if (s.at >= last.at) last = s;
+    if (s.at >= latest.at) latest = s;
+    if (s.at < earliestInWindow.at) earliestInWindow = s;
   }
-  const delta = Math.round(Math.max(0, last.usedPercent - first.usedPercent) * 1e4) / 1e4;
-  return { usedPercent: delta, since: first.at, samples: inWindow.length, startUsedPercent: first.usedPercent };
+  let baseline = null;
+  for (const s of history) {
+    if (s.at <= windowStart && (baseline === null || s.at >= baseline.at)) baseline = s;
+  }
+  if (baseline === null) baseline = earliestInWindow;
+  const delta = Math.round(Math.max(0, latest.usedPercent - baseline.usedPercent) * 1e4) / 1e4;
+  return { usedPercent: delta, since: baseline.at, samples: inWindow.length, startUsedPercent: baseline.usedPercent };
 }
 
 // src/server/status.ts
@@ -2293,7 +2298,8 @@ function toPanelData(merged, auth, fromCache) {
     ...merged.usagePeriods ? {
       weekUsedPercent: merged.usagePeriods.week.usedPercent,
       fiveHourUsedPercent: merged.usagePeriods.fiveHour.usedPercent,
-      // 起点是窗口内最早那条本地样本，不是「当前月度剩余」：周期条才有可解释的底
+      // 基线 = 窗口起点前最近那条本地样本（无起点前样本才退化为窗口内最早），不是「当前月度剩余」
+      // 掉授权/离线跨过窗口起点也不重置基线；断档长于窗口时会把断档期用量计入（会高估，属已知近似）
       weekStartUsedPercent: merged.usagePeriods.week.startUsedPercent,
       fiveHourStartUsedPercent: merged.usagePeriods.fiveHour.startUsedPercent
     } : {},
@@ -2346,7 +2352,7 @@ function toPanelData(merged, auth, fromCache) {
   if (fromCache) notices.push({ kind: "cache", text: "\u5B9E\u65F6\u989D\u5EA6\u83B7\u53D6\u5931\u8D25 \xB7 \u663E\u793A\u6700\u8FD1\u4E00\u6B21\u7F13\u5B58\u5FEB\u7167" });
   if (monthUsed !== null && credits.total === null) notices.push({ kind: "credits", text: "\u672A\u80FD\u786E\u5B9A\u5957\u9910\u603B\u70B9\u6570 \xB7 \u4EC5\u663E\u793A\u767E\u5206\u6BD4" });
   return {
-    version: "0.4.0",
+    version: "0.4.1",
     // 时间戳跟着数据走：实时取数 = 本轮 snapshot.fetchedAt；缓存回放 = 缓存里那条的抓取时刻（绝非标成「刚刚」）
     fetchedAt: merged.quota.fetchedAt || merged.updatedAt,
     fromCache,
@@ -2378,7 +2384,7 @@ function failedSnapshot(now) {
 function fallbackPanel() {
   const quota = failedSnapshot(/* @__PURE__ */ new Date());
   return {
-    version: "0.4.0",
+    version: "0.4.1",
     fetchedAt: quota.fetchedAt,
     fromCache: false,
     auth: { state: "none", source: null, storage: "none", recovery: { attemptedAt: null, ok: null } },

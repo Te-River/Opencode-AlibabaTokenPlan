@@ -28,7 +28,7 @@ npm run build   # 删除 dist → Babel(solid JSX @opentui) → esbuild(tui/serv
 ```powershell
 npm run typecheck              # tsc --noEmit
 npm run build                  # 必须先 build：test 读 dist/core.mjs
-node scripts/test.mjs          # 171 条，自定义 runner + node:test assert，零网络/零宿主
+node scripts/test.mjs          # 173 条，自定义 runner + node:test assert，零网络/零宿主
 node scripts/smoke.mjs         # TUI 加载形状 + gui/plugin.toml 字段 + gui/init.js stub 加载/注册/首帧渲染
 npm run publish:check          # build + test + smoke + npm pack --dry-run
 ```
@@ -82,6 +82,7 @@ npm run publish:check          # build + test + smoke + npm pack --dry-run
 ## 关键模块
 
 - `src/core/**`：纯 Node 数据层（额度、折扣文档解析、token 序列、本地历史、凭证/浏览器）。
+- `src/core/usage-history.ts`：本地累计采样（保留 8 天 / 最多 2000 条，schema v1：at/usedPercent/remainingPercent）。`periodUsage` 基线 = 历史里 `at <= windowStart` 的最近一条（无起点前样本才退化为窗口内最早样本），delta = 当前累计 − 基线（≥0）；掉授权/离线跨过窗口起点不得把基线重置成窗口内首条；无窗口内样本 → `samples=0`/null（「数据采集中」）。7 天 / 5h「合计 xx Token」来自服务端遥测（`usage-series.ts` 尾点），月合计为服务端日点求和。
 - `src/server/**`：server 插件 + 7 个 RPC handler + 30s 缓存/聚合。
 - `src/shared/rpc.ts`：server↔GUI 唯一契约（方法/入参/出参/events）。
 - `src/tui/**`：TUI 表面（侧栏/页脚/`/tokenplan`）。

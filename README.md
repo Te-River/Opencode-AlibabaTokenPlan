@@ -17,14 +17,14 @@ TUI 在侧栏与页脚各有一行摘要；Desktop 2.6.0+ 提供侧栏 `Token Pl
 ```jsonc
 // ~/.config/opencode/opencode.jsonc —— Desktop（server + GUI）
 {
-  "plugins": ["@te-river/opencode-alibabatokenplan@0.4.0"]
+  "plugins": ["@te-river/opencode-alibabatokenplan@0.4.1"]
 }
 ```
 
 ```jsonc
 // ~/.config/opencode/cli.json —— TUI
 {
-  "plugins": ["@te-river/opencode-alibabatokenplan@0.4.0"]
+  "plugins": ["@te-river/opencode-alibabatokenplan@0.4.1"]
 }
 ```
 
@@ -35,7 +35,7 @@ Desktop 验证：首次加载 GUI 时 Desktop 会请求批准 `server-write` cap
 **Token Plan** 标签，或命令面板搜索「打开 Token Plan」→ 按「授权」直接拉起首选适配器的浏览器完成登录
 （要换 Firefox / 粘贴 Cookie 等点「更多授权方式」）。命令面板「Token Plan 授权」或 `mod+shift+t` 会弹出授权 dialog。
 
-TUI 验证：`/tokenplan` 标题显示 `Token Plan 额度与优惠 · v0.4.0`，侧栏出现额度条与模型折扣；
+TUI 验证：`/tokenplan` 标题显示 `Token Plan 额度与优惠 · v0.4.1`，侧栏出现额度条与模型折扣；
 首次运行侧栏显示 `额度 未授权 · …`，打开 `/tokenplan` → 按 `a` → 选中一个可用浏览器登录一次。
 
 ## 界面
@@ -92,14 +92,14 @@ Cookie 串（单行，至少两个 `name=value` 对）粘进对话框，校验�
   失败冷却 30 分钟并落盘 `recovery.json`（跨重启生效），GUI 显示「自动恢复失败 · 请重新授权」。
 - 失败可见：server 不可达时页面显示「Server 未连接」与重试按钮，授权失败逐条显示原因，不静默。TUI 授权流程未变。
 
-## 从 0.2.x 升级到 0.3.0 / 0.4.0
+## 从 0.2.x 升级到 0.3.0 / 0.4.1
 
 0.3.0 为 Desktop GUI 重新拆出入口：`.` 是 server（`dist/server.js`），`./tui` 是 TUI，
 `./gui-experimental` 是 GUI。**TUI 用户无需改动** `cli.json`；要用 Desktop，把同一个包加进
 `opencode.jsonc` 的 `plugins[]` 并完全重启 Desktop。
 
-0.4.0 起 `./gui-experimental` 改为指向 `gui/plugin.toml`（OpenCode 2.6.0 Psychoscript 格式），
-旧的 `dist/gui-experimental.cjs` 预构建产物已移除；请把 Desktop 升到 2.6.0+ 并安装 0.4.0+。
+0.4.1 起 `./gui-experimental` 改为指向 `gui/plugin.toml`（OpenCode 2.6.0 Psychoscript 格式），
+旧的 `dist/gui-experimental.cjs` 预构建产物已移除；请把 Desktop 升到 2.6.0+ 并安装 0.4.1+。
 
 ## 从 0.1.x 迁移
 
@@ -138,6 +138,7 @@ Cookie 串（单行，至少两个 `name=value` 对）粘进对话框，校验�
 - 额度：外接浏览器授权拿到的会话 Cookie（或手动粘贴的 Cookie）打百炼控制台 API（4 个子调用，任一失败只降级该段）；
   结果按 `schemaVersion: 2` 缓存在 `%USERPROFILE%\.cache\opencode\alibabatokenplan\quota-cache.json`，
   缓存里没有任何凭证字段。
+- 周期消耗（近 7 天 / 近 5 小时）：本地累计采样实时相减 —— 基线取窗口起点前最近的累计样本（8 天保留），当前累计 − 基线；中途掉授权/离线不丢基准，窗口内无样本才显示「数据采集中」。「合计 xx Token」来自服务端遥测（7 天 / 5h 尾点），月合计为服务端日点求和推算。
 - 优惠：随包快照（`bailian-snapshot`，离线可用），本地纯函数计算窗口与倒计时。
 - 失败按类别给文案：未授权 / 登录已过期 / 网络 / 数据无法识别，绝不抛进渲染。
 
@@ -147,7 +148,7 @@ Cookie 串（单行，至少两个 `name=value` 对）粘进对话框，校验�
 npm install
 npm run build      # esbuild: dist/tui.js + dist/server.js + dist/core.mjs，并校验 gui/plugin.toml + gui/init.js
 npm run typecheck  # tsc --noEmit
-npm test           # core 单测 + GUI 逻辑测试（171 条）
+npm test           # core 单测 + GUI 逻辑测试（173 条）
 npm run smoke      # TUI 加载形状 + gui 加载/注册/首帧渲染
 ```
 

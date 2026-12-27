@@ -32,7 +32,7 @@ export interface QuotaUsage {
   monthConsumedPercent?: number;
   weekUsedPercent?: number;
   fiveHourUsedPercent?: number;
-  /** 本期起点已用百分比 = 窗口内最早一条本地样本的 usedPercent（周期条按「起始已用 → 当前已用」画）；无样本 = null。 */
+  /** 本期基线已用百分比 = 窗口起点前最近一条本地样本的 usedPercent（无则窗口内最早；周期条按「基线 → 当前」画）；无样本 = null。 */
   weekStartUsedPercent?: number | null;
   fiveHourStartUsedPercent?: number | null;
   resetTime: string | null;

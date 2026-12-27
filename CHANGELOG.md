@@ -3,6 +3,15 @@
 All notable changes to this project will be documented in this file.
 格式参照 https://keepachangelog.com/zh-CN/1.1.0/
 
+## [0.4.1] - 2026-12-27
+
+### Fixed
+- 近 7 天 / 近 5 小时周期消耗基线：`periodUsage` 改为「当前累计 − 窗口起点前最近累计样本」（整段历史里 `at <= 窗口起点` 取最近；仅当没有起点前样本才退化为窗口内最早样本）。掉授权/重启/离线跨过窗口起点后不再把窗口内首条当基线（修复 5h 卡片刚恢复授权时显示 `-0.0%` / `-3` 的问题）；无窗口内样本仍是 `samples=0` /「数据采集中」
+- 7 天 / 5h「合计 xx Token」仍来自服务端遥测尾点，月合计为服务端日点求和推算（`usage-series.ts` 未改）；进度条渲染与 16 字符规则未改（保持 0.4.0 满宽 `ui.box` 分段条）
+
+### Changed
+- 版本 0.4.1（`package.json` / `package-lock.json` / `gui/plugin.toml`）；测试 173 条
+
 ## [0.4.0] - 2026-12-27
 
 ### Fixed

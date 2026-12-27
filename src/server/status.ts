@@ -133,7 +133,8 @@ function toPanelData(merged: TokenPlanStatus, auth: QuotaPanelData["auth"], from
       ? {
           weekUsedPercent: merged.usagePeriods.week.usedPercent,
           fiveHourUsedPercent: merged.usagePeriods.fiveHour.usedPercent,
-          // 起点是窗口内最早那条本地样本，不是「当前月度剩余」：周期条才有可解释的底
+          // 基线 = 窗口起点前最近那条本地样本（无起点前样本才退化为窗口内最早），不是「当前月度剩余」
+          // 掉授权/离线跨过窗口起点也不重置基线；断档长于窗口时会把断档期用量计入（会高估，属已知近似）
           weekStartUsedPercent: merged.usagePeriods.week.startUsedPercent,
           fiveHourStartUsedPercent: merged.usagePeriods.fiveHour.startUsedPercent,
         }

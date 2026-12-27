@@ -2291,17 +2291,22 @@ function generationSample(snapshot, now) {
   return { at: Number.isFinite(at) ? at : now.getTime(), usedPercent: window.usedPercent, remainingPercent: window.remainingPercent };
 }
 function periodUsage(history, nowMs, windowMs) {
-  const sinceMs = nowMs - windowMs;
-  const inWindow = history.filter((s) => s.at >= sinceMs && s.at <= nowMs);
+  const windowStart = nowMs - windowMs;
+  const inWindow = history.filter((s) => s.at >= windowStart && s.at <= nowMs);
   if (inWindow.length === 0) return { usedPercent: 0, since: null, samples: 0, startUsedPercent: null };
-  let first = inWindow[0];
-  let last = inWindow[0];
+  let latest = inWindow[0];
+  let earliestInWindow = inWindow[0];
   for (const s of inWindow) {
-    if (s.at < first.at) first = s;
-    if (s.at >= last.at) last = s;
+    if (s.at >= latest.at) latest = s;
+    if (s.at < earliestInWindow.at) earliestInWindow = s;
   }
-  const delta = Math.round(Math.max(0, last.usedPercent - first.usedPercent) * 1e4) / 1e4;
-  return { usedPercent: delta, since: first.at, samples: inWindow.length, startUsedPercent: first.usedPercent };
+  let baseline = null;
+  for (const s of history) {
+    if (s.at <= windowStart && (baseline === null || s.at >= baseline.at)) baseline = s;
+  }
+  if (baseline === null) baseline = earliestInWindow;
+  const delta = Math.round(Math.max(0, latest.usedPercent - baseline.usedPercent) * 1e4) / 1e4;
+  return { usedPercent: delta, since: baseline.at, samples: inWindow.length, startUsedPercent: baseline.usedPercent };
 }
 
 // src/core/usage-series.ts

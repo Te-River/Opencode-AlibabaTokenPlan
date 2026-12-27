@@ -13,12 +13,12 @@ export interface UsageSample {
   remainingPercent: number; // 0–100
 }
 
-/** 一个窗口内的用量增量：最早样本 → 窗口内最新样本。 */
+/** 一个窗口内的用量增量：窗口起点前最近累计样本（基线）→ 窗口内最新样本。 */
 export interface PeriodUsage {
-  usedPercent: number; // 窗口内增量，≥0
-  since: number | null; // 窗口内最早样本时刻；无样本 = null
+  usedPercent: number; // 窗口内增量（累计差值），≥0
+  since: number | null; // 基线样本时刻（窗口起点前最近；无起点前样本时退化为窗口内最早）；无样本 = null
   samples: number; // 窗口内样本数
-  /** 本期起点已用百分比（窗口内最早一条样本）；无样本 = null。周期条从这里起画。 */
+  /** 基线已用百分比（同 since；周期条从这里起画）；无样本 = null。 */
   startUsedPercent: number | null;
 }
 
@@ -95,20 +95,30 @@ export function generationSample(snapshot: Pick<QuotaSnapshot, "ok" | "fetchedAt
 }
 
 /**
- * 窗口内增量：取窗口内最早与最新样本，delta = max(0, 最新 − 最早)。
- * 最新样本即刚写入的当前值；无样本 → 0（调用方据此显示「数据采集中」）。
+ * 窗口内增量：当前累计样本 − 窗口起点前最近的累计样本（基线），delta = max(0, 最新 − 基线)。
+ * 采样记录的是累计已用百分比，所以掉授权/重启/离线导致窗口内缺样本时，基线仍取窗口起点前最近的样本，
+ * 不会把基线重置成掉线后的第一条（否则几分钟的增量会被当成整个周期）。
+ * 仅当历史里没有起点前样本（新装/刚清过历史）才退化为窗口内最早样本；无窗口内样本 → 0/null（数据采集中）。
+ * 已知近似：断档比窗口还长时，基线会取到窗口起点之前更早的样本，差值会把断档期用量一并计入（高估）；
+ * 月额度重置跨过窗口起点时基线是重置前高值，delta 钳成 0（直到当前累计超过基线）。
+ * 保留 4 位小数：<0.01% 的真实增量不能被抹成 0（条上至少要画 1 格叠加段），显示层再定小数位。
  */
 export function periodUsage(history: UsageSample[], nowMs: number, windowMs: number): PeriodUsage {
-  const sinceMs = nowMs - windowMs;
-  const inWindow = history.filter((s) => s.at >= sinceMs && s.at <= nowMs);
+  const windowStart = nowMs - windowMs;
+  const inWindow = history.filter((s) => s.at >= windowStart && s.at <= nowMs);
   if (inWindow.length === 0) return { usedPercent: 0, since: null, samples: 0, startUsedPercent: null };
-  let first = inWindow[0];
-  let last = inWindow[0];
+  let latest = inWindow[0];
+  let earliestInWindow = inWindow[0];
   for (const s of inWindow) {
-    if (s.at < first.at) first = s;
-    if (s.at >= last.at) last = s;
+    if (s.at >= latest.at) latest = s;
+    if (s.at < earliestInWindow.at) earliestInWindow = s;
   }
-  // 保留 4 位小数：<0.01% 的真实增量不能被抹成 0（条上至少要画 1 格叠加段），显示层再定小数位。
-  const delta = Math.round(Math.max(0, last.usedPercent - first.usedPercent) * 1e4) / 1e4;
-  return { usedPercent: delta, since: first.at, samples: inWindow.length, startUsedPercent: first.usedPercent };
+  // 基线 = 整个历史里 at <= 窗口起点 的最近一条（保留 8 天，7 天窗口通常存在）；没有才退回窗口内最早。
+  let baseline: UsageSample | null = null;
+  for (const s of history) {
+    if (s.at <= windowStart && (baseline === null || s.at >= baseline.at)) baseline = s;
+  }
+  if (baseline === null) baseline = earliestInWindow;
+  const delta = Math.round(Math.max(0, latest.usedPercent - baseline.usedPercent) * 1e4) / 1e4;
+  return { usedPercent: delta, since: baseline.at, samples: inWindow.length, startUsedPercent: baseline.usedPercent };
 }

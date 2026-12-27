@@ -602,7 +602,7 @@ test("sidebarLines：总量为 0 的加购不占行，正数总量才显示", ()
   assert.deepEqual(sidebarLines(positive, now.getTime()), ["加购剩余 1,800 credits"]);
 });
 
-test("periodUsage：起点取窗口内最早样本（周期条的底），无样本为 null", () => {
+test("periodUsage：窗口起点前最近样本作基线；无起点前样本退回窗口内最早；无样本为 null", () => {
   const history = [
     { at: 1_000, usedPercent: 8.8, remainingPercent: 91.2 },
     { at: 2_000, usedPercent: 9.1, remainingPercent: 90.9 },
@@ -610,12 +610,153 @@ test("periodUsage：起点取窗口内最早样本（周期条的底），无样
   ];
   const week = periodUsage(history, 3_000, 7 * 86_400_000);
   assert.equal(week.startUsedPercent, 8.8);
+  assert.equal(week.since, 1_000);
   assert.ok(Math.abs(week.usedPercent - 0.7) < 1e-9, String(week.usedPercent));
   assert.equal(week.samples, 3);
-  // 5 小时窗口只覆盖最后两条 → 起点跟着变成 9.1
+  // 5 小时窗口：窗口内两条（2000/3000），基线取窗口起点（1500）前最近的 1000 → 仍是 8.8
   const five = periodUsage(history, 3_000, 1_500);
-  assert.equal(five.startUsedPercent, 9.1);
+  assert.equal(five.startUsedPercent, 8.8);
+  assert.equal(five.since, 1_000);
+  assert.equal(five.samples, 2);
+  assert.ok(Math.abs(five.usedPercent - 0.7) < 1e-9, String(five.usedPercent));
+  // 无起点前样本：退化到窗口内最早样本（旧行为）
+  const fresh = periodUsage(history.slice(1), 3_000, 1_500); // [2000 9.1, 3000 9.5]
+  assert.equal(fresh.startUsedPercent, 9.1);
+  assert.equal(fresh.since, 2_000);
+  assert.equal(fresh.samples, 2);
+  assert.ok(Math.abs(fresh.usedPercent - 0.4) < 1e-9, String(fresh.usedPercent));
+  // at === windowStart 的样本既在窗口内也可作基线（<= 最近一条）
+  const boundary = periodUsage(
+    [
+      { at: 500, usedPercent: 7, remainingPercent: 93 },
+      { at: 1_500, usedPercent: 9, remainingPercent: 91 },
+      { at: 3_000, usedPercent: 10, remainingPercent: 90 },
+    ],
+    3_000,
+    1_500,
+  );
+  assert.equal(boundary.since, 1_500);
+  assert.equal(boundary.startUsedPercent, 9);
+  assert.equal(boundary.samples, 2);
+  // 保留 4 位小数：0.00006 → 0.0001（不抹成 0）；0.00002 → 0（不吐出 5 位小数）
+  const round4 = periodUsage(
+    [
+      { at: 1_000, usedPercent: 10.00004, remainingPercent: 89.99996 },
+      { at: 3_000, usedPercent: 10.0001, remainingPercent: 89.9999 },
+    ],
+    3_000,
+    1_500,
+  );
+  assert.equal(round4.usedPercent, 0.0001);
+  assert.equal(round4.startUsedPercent, 10.00004);
+  assert.equal(round4.samples, 1);
+  const tiny = periodUsage(
+    [
+      { at: 1_000, usedPercent: 10.00001, remainingPercent: 89.99999 },
+      { at: 3_000, usedPercent: 10.00003, remainingPercent: 89.99997 },
+    ],
+    3_000,
+    1_500,
+  );
+  assert.equal(tiny.usedPercent, 0);
+  // 起点前基线高于当前（额度重置跨过窗口起点）：差值负数钳为 0，基线仍取起点前那条
+  const dropped = periodUsage(
+    [
+      { at: 1_000, usedPercent: 55.5, remainingPercent: 44.5 },
+      { at: 3_000, usedPercent: 2, remainingPercent: 98 },
+    ],
+    3_000,
+    1_500,
+  );
+  assert.equal(dropped.usedPercent, 0);
+  assert.equal(dropped.since, 1_000);
+  assert.equal(dropped.startUsedPercent, 55.5);
+  assert.equal(dropped.samples, 1);
+  // 有起点前样本但窗口内为空 → 仍是 0/null/0/null（「数据采集中」）
+  assert.deepEqual(periodUsage([{ at: 1_000, usedPercent: 5, remainingPercent: 95 }], 10_000, 1_500), {
+    usedPercent: 0,
+    since: null,
+    samples: 0,
+    startUsedPercent: null,
+  });
+  // at > nowMs 的未来样本既不算窗口内也不得当作最新值
+  const future = periodUsage(
+    [
+      { at: 1_000, usedPercent: 8, remainingPercent: 92 },
+      { at: 2_000, usedPercent: 9, remainingPercent: 91 },
+      { at: 4_000, usedPercent: 50, remainingPercent: 50 },
+    ],
+    3_000,
+    1_500,
+  );
+  assert.equal(future.usedPercent, 1);
+  assert.equal(future.since, 1_000);
+  assert.equal(future.samples, 1);
   assert.deepEqual(periodUsage([], 3_000, 86_400_000), { usedPercent: 0, since: null, samples: 0, startUsedPercent: null });
+});
+
+test("periodUsage 回归：掉授权跨越窗口起点时基线不重置（取窗口前累计样本，而非窗口内首条）", () => {
+  const HOUR = 3_600_000;
+  const now = 1_000_000;
+  // 5h 窗口：10h 前累计 79.0，随后掉授权空窗，恢复后当前 80.0（窗口内仅 1 条）
+  const gap = periodUsage(
+    [
+      { at: now - 10 * HOUR, usedPercent: 79.0, remainingPercent: 21.0 },
+      { at: now, usedPercent: 80.0, remainingPercent: 20.0 },
+    ],
+    now,
+    5 * HOUR,
+  );
+  assert.equal(gap.usedPercent, 1);
+  assert.equal(gap.since, now - 10 * HOUR);
+  assert.equal(gap.startUsedPercent, 79);
+  assert.equal(gap.samples, 1);
+  // 多个起点前样本：取 at 最大（最近）的那条作基线（乱序输入也要正确）
+  const multi = periodUsage(
+    [
+      { at: now - 8 * HOUR, usedPercent: 70, remainingPercent: 30 },
+      { at: now - 6 * HOUR, usedPercent: 75, remainingPercent: 25 },
+      { at: now - 10 * HOUR, usedPercent: 60, remainingPercent: 40 },
+      { at: now, usedPercent: 80, remainingPercent: 20 },
+    ],
+    now,
+    5 * HOUR,
+  );
+  assert.equal(multi.startUsedPercent, 75);
+  assert.equal(multi.since, now - 6 * HOUR);
+  assert.equal(multi.usedPercent, 5);
+  assert.equal(multi.samples, 1);
+  // 7 天窗口 + 8 天保留：窗口起点前 20h（8 天内）的样本仍可作 7d 基线
+  const week = periodUsage(
+    [
+      { at: now - 7 * 24 * HOUR - 20 * HOUR, usedPercent: 20, remainingPercent: 80 },
+      { at: now - 3 * 24 * HOUR, usedPercent: 50, remainingPercent: 50 },
+      { at: now, usedPercent: 62.5, remainingPercent: 37.5 },
+    ],
+    now,
+    7 * 24 * HOUR,
+  );
+  assert.equal(week.startUsedPercent, 20);
+  assert.equal(week.since, now - 7 * 24 * HOUR - 20 * HOUR);
+  assert.equal(week.usedPercent, 42.5);
+  assert.equal(week.samples, 2);
+  // 起点前样本 + 多条窗口内样本：基线仍是起点前那条，samples 只数窗口内
+  const many = periodUsage(
+    [
+      { at: now - 6 * HOUR, usedPercent: 50, remainingPercent: 50 },
+      { at: now - 4 * HOUR, usedPercent: 55, remainingPercent: 45 },
+      { at: now - 3 * HOUR, usedPercent: 58, remainingPercent: 42 },
+      { at: now - 2 * HOUR, usedPercent: 60, remainingPercent: 40 },
+      { at: now - 1 * HOUR, usedPercent: 62, remainingPercent: 38 },
+      { at: now, usedPercent: 63.5, remainingPercent: 36.5 },
+    ],
+    now,
+    5 * HOUR,
+  );
+  assert.equal(many.startUsedPercent, 50);
+  assert.equal(many.since, now - 6 * HOUR);
+  assert.equal(many.usedPercent, 13.5);
+  assert.equal(many.samples, 5);
 });
 
 // ═════════════════ 官方表序 / 档位限额 / 点数（服务端精确值）/ 帧代次 ═════════════════
@@ -819,7 +960,7 @@ test("server 一帧：月额度 / 周期 / 点数同代；5s 内命中缓存整�
     assert.equal(quotaCalls, 2);
     assert.equal(next.usage.monthConsumedPercent, 8.3); // 月额度与周期一起换代
     assert.equal(next.usage.weekUsedPercent, 0.1); // 8.2 → 8.3；植入的 30% 已按代次丢弃
-    assert.equal(next.usage.weekStartUsedPercent, 8.2); // 周期条的底 = 窗口内最早样本
+    assert.equal(next.usage.weekStartUsedPercent, 8.2); // 周期条的底 = 基线（历史都在窗口内 → 退化窗口内最早样本 8.2）
     assert.equal(next.usage.fiveHourStartUsedPercent, 8.2);
     assert.equal(next.credits.used, 3735);
     assert.equal(next.credits.remaining, 41265);
@@ -840,6 +981,39 @@ test("server 一帧：月额度 / 周期 / 点数同代；5s 内命中缓存整�
     assert.equal(unknown.fiveHourConsumedCredits, null);
     assert.equal(unknown.periodSource, null); // 总点数未知 → 没有可信的周期点数，也不谎报来源
     assert.ok(unknown.notices.some((n) => n.text.includes("未能确定套餐总点数")));
+  }));
+
+test("server toPanelData：掉授权跨越 5h 窗口后周期值仍以窗口前累计样本为基线", () =>
+  withIsolatedState({ ATP_STATE_ROOT: "server-gap-baseline", ATP_STATE_DIR: "server-gap-baseline-cache" }, async () => {
+    const HOUR = 3_600_000;
+    const T = Date.parse("2026-11-16T12:00:00.000Z");
+    // 10 小时前留下累计样本（79%），随后掉授权空窗；恢复后第一次取数是 80%（窗口内只有这一条）
+    recordUsageSample({ at: T - 10 * HOUR, usedPercent: 79, remainingPercent: 21 });
+    server.invalidateQuotaPanel();
+    const panel = await server.getQuotaPanel(true, {
+      quota: async () => ({
+        ok: true,
+        source: "browser-session",
+        fetchedAt: new Date(T).toISOString(),
+        plan: { status: "Normal", specCode: "essential", remainingDays: 12, endTime: "2026-12-31 00:00:00", endAtMs: T + 86_400_000 },
+        window: { window: "month", usedPercent: 80, remainingPercent: 20, usedCredits: 36000, totalCredits: 45000, resetTime: null, resetAtMs: T + 86_400_000 },
+        addon: null,
+        qwenwork: null,
+        error: null,
+      }),
+      document: async () => officialDocument,
+      credential: async () => "authorized",
+      series: async () => null,
+      now: () => new Date(T),
+    });
+    assert.equal(panel.usage.fiveHourUsedPercent, 1); // 80 − 79；旧行为会拿窗口内唯一一条当基线 → 0
+    assert.equal(panel.usage.fiveHourStartUsedPercent, 79);
+    assert.equal(panel.usage.weekUsedPercent, 1);
+    assert.equal(panel.usage.weekStartUsedPercent, 79);
+    // 周期点数 = 1% × 45,000 = 450；samples=1 也能算出（不再显示「数据采集中」）
+    assert.equal(panel.fiveHourConsumedCredits, 450);
+    assert.equal(panel.weekConsumedCredits, 450);
+    assert.equal(panel.periodSource, "local"); // samples>0 且点数可算 → 本机观测来源
   }));
 
 test("server 缓存回放：fetchedAt 用缓存那条的抓取时刻、fromCache=true、notices 带 cache", () =>
@@ -899,7 +1073,7 @@ const noSamples = {
   fiveHour: { usedPercent: 0, since: null, samples: 0 },
 };
 
-test("usage-history：三条采样差分出近 7 天 72.6%、近 5h 42.6%，无样本为 0", () => {
+test("usage-history：三条采样实时相减（7d/5h 均以窗口起点前最近累计样本为基线），无样本为 0", () => {
   fs.rmSync(usageHistoryPath(), { force: true });
   recordUsageSample({ at: SERIES_NOW - 6 * DAY_MS, usedPercent: 10, remainingPercent: 90 });
   recordUsageSample({ at: SERIES_NOW - 4 * HOUR_MS, usedPercent: 40, remainingPercent: 60 });
@@ -910,11 +1084,12 @@ test("usage-history：三条采样差分出近 7 天 72.6%、近 5h 42.6%，无�
   assert.equal(week.usedPercent, 72.6);
   assert.equal(week.since, SERIES_NOW - 6 * DAY_MS);
   assert.equal(week.samples, 3);
-  assert.equal(week.startUsedPercent, 10); // 7 天窗口的底 = 六天前那条样本
+  assert.equal(week.startUsedPercent, 10); // 7 天窗口无起点前样本 → 退化到窗口内最早（六天前）
   const fiveHour = periodUsage(history, SERIES_NOW, 5 * HOUR_MS);
-  assert.equal(fiveHour.usedPercent, 42.6);
+  assert.equal(fiveHour.usedPercent, 72.6); // 5h 基线 = 窗口起点前最近的六天前样本（10%）
+  assert.equal(fiveHour.since, SERIES_NOW - 6 * DAY_MS);
   assert.equal(fiveHour.samples, 2);
-  assert.equal(fiveHour.startUsedPercent, 40);
+  assert.equal(fiveHour.startUsedPercent, 10);
   assert.deepEqual(periodUsage([], SERIES_NOW, 7 * DAY_MS), { usedPercent: 0, since: null, samples: 0, startUsedPercent: null });
   // 额度重置让「已用」回退时，增量不得为负
   const reset = periodUsage(
@@ -2561,7 +2736,7 @@ async function advanceWait(harness, seconds) {
 
 function sampleGuiPanel() {
   return {
-    version: "0.4.0",
+    version: "0.4.1",
     fetchedAt: new Date(2026, 0, 2, 3, 4, 5).toISOString(),
     fromCache: false,
     auth: { state: "none", source: null, storage: "none", recovery: { attemptedAt: null, ok: null } },
@@ -3012,7 +3187,7 @@ guiTest("GUI store：status 400/404 未就绪竞态短退避重试，成功前�
     await advanceWait(env.harness, 1.5);
     assert.equal(env.calls("status").length, 3);
     await env.harness.flush();
-    assert.equal(env.store.state.data.version, "0.4.0");
+    assert.equal(env.store.state.data.version, "0.4.1");
     assert.equal(env.store.state.error, null);
     assert.equal(env.store.state.refreshing, false);
     assert.equal(env.toasts.length, 0);
@@ -3100,7 +3275,7 @@ guiTest("GUI store：refresh 进行中重入被忽略（不并发、不提前清
     first.resolve(rpcOk(sampleGuiPanel()));
     pending = null;
     await env.harness.flush();
-    assert.equal(env.store.state.data.version, "0.4.0");
+    assert.equal(env.store.state.data.version, "0.4.1");
     assert.equal(env.store.state.refreshing, false);
 
     const second = deferred();
@@ -4002,7 +4177,7 @@ guiTest("GUI init：面板/设置页/dialog 渲染同步返回 ui 节点，Memo 
     assert.equal(memoCalls[0].version, env.version());
     assert.ok(memoCalls[0].version >= 1);
     const panelText = uiStrings(panelNode).join("\n");
-    for (const expected of ["Token Plan", "v0.4.0", "套餐", "月额度", "近 7 天", "近 5 小时", "模型折扣", "授权"]) {
+    for (const expected of ["Token Plan", "v0.4.1", "套餐", "月额度", "近 7 天", "近 5 小时", "模型折扣", "授权"]) {
       assert.ok(panelText.includes(expected), `面板缺少文案 ${expected}`);
     }
     assert.ok(panelText.includes("≈32,655/45,000"), "credits.exact=false 应带 ≈");
@@ -4605,7 +4780,7 @@ guiTest("GUI 清单：gui/plugin.toml 通过 plugin.schema.json 校验且 versio
 
 guiTest("GUI 清单：package.json 指向 Psychoscript 插件，无旧 Vite/Electron 依赖与清单", () => {
   const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-  assert.equal(pkg.version, "0.4.0");
+  assert.equal(pkg.version, "0.4.1");
   assert.equal(pkg.exports["./gui-experimental"]?.default, "./gui/plugin.toml");
   assert.ok(pkg.files.includes("gui"));
   assert.ok(!pkg.files.includes("dist/gui-experimental.cjs"));
