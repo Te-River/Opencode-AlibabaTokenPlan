@@ -3,6 +3,12 @@
 All notable changes to this project will be documented in this file.
 格式参照 https://keepachangelog.com/zh-CN/1.1.0/
 
+## [0.4.3] - 2026-12-27
+
+### Changed
+- Desktop GUI 进度条非 0 段最小宽度 5pt → **3pt**（`BAR_MIN_WIDTH = 3`，`minW: 3`）：1.6% 剩余等极小段不再出现明显白块；仍对未用/周期/已用所有非 0 段生效，=0 不渲染；连续百分比宽度、颜色与 TUI 字符条规则不变
+- 版本 0.4.3（`package.json` / `package-lock.json` / `gui/plugin.toml`）；测试 173 条
+
 ## [0.4.2] - 2026-12-27
 
 ### Fixed

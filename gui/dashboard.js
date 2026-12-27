@@ -10,8 +10,8 @@ const DANGER = "status-danger";
 /** 进度条配色：未用=进度条填充（surface-inverse）、已用=轨道（surface-3）、周期=periodColor。 */
 const BAR_UNUSED = "surface-inverse";
 const BAR_USED = "surface-3";
-/** 进度条每段最小宽度（逻辑点）：所有非 0 段（未用/周期/已用）至少 5pt 可见，=0 的段不渲染。 */
-const BAR_MIN_WIDTH = 5;
+/** 进度条每段最小宽度（逻辑点）：所有非 0 段（未用/周期/已用）至少 3pt 可见，=0 的段不渲染。 */
+const BAR_MIN_WIDTH = 3;
 
 /** 共享样式对象冻结后由宿主解码一次（同 UiLayoutProps 约定）。 */
 const CARD = Object.freeze({
@@ -62,7 +62,7 @@ function barWidth(percent) {
 
 /**
  * 满宽分段进度条：连续百分比宽度的 ui.box（不依赖宿主布局宽度，也不按 16 字符格取整）。
- * 未用 → surface-inverse、周期 → periodColor、其余已用 → surface-3；所有非 0 段都带 minW 5（零宽段已由 parts 跳过）。
+ * 未用 → surface-inverse、周期 → periodColor、其余已用 → surface-3；所有非 0 段都带 minW 3（零宽段已由 parts 跳过）。
  */
 function barNode(parts, periodColor) {
   const boxes = parts.map((part) => {

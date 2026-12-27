@@ -66,7 +66,7 @@ function barParts(usedPercent) {
 
 /**
  * 周期叠加条分段（连续百分比）：未用（剩余）→ 周期消耗 → 其余已用/轨道。
- * 各段最小宽度由 dashboard.js 的 barNode 统一加 minW: 5（所有非 0 段；=0 不渲染）。
+ * 各段最小宽度由 dashboard.js 的 barNode 统一加 minW（BAR_MIN_WIDTH，当前 3；所有非 0 段；=0 不渲染）。
  * unused = clamp(100−used)；period = min(clamp(periodUsedPercent), unused 之外的剩余空间)；track = used − period。
  * 零宽段不返回；非法月值 → []，period 缺失/非法按 0。
  */
