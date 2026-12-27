@@ -14,7 +14,7 @@ import type { AdapterId, BrowserCandidate, BrowserFamily, BrowserId, DetectedAda
 import { resolveDefaultBrowser, type DefaultBrowserResolver } from "./default-browser";
 import { PAGE_URL } from "./request";
 
-const CDP_READY_MS = 6000; // Δ4：spawn 后 6s 内 /json/version 必就绪，否则转自有 profile
+const CDP_READY_MS = 12_000; // Δ4：spawn 后 12s 内 /json/version 必就绪（冷启动的 profile 可达 6s+）
 const POLL_MS = 300;
 
 interface BrowserDef {
@@ -434,30 +434,61 @@ async function cdpReady(port: number): Promise<boolean> {
   }
 }
 
-/** 起一个带 --remote-debugging-port 的自有 profile 实例；6s 内不就绪 → 清理自己的进程并抛错（调用方可换下一条路）。 */
-export async function launchChromium(browser: BrowserCandidate, signal: AbortSignal): Promise<ChromiumHandle> {
+/** 单测注入（生产不传）：spawn / CDP 就绪探测 / 端口 / 等待 / 关闭 / 时钟可替换，测试不启动真实进程。 */
+export interface LaunchDeps {
+  spawn?: typeof spawn;
+  cdpReady?: (port: number) => Promise<boolean>;
+  freePort?: () => Promise<number>;
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  close?: (handle: ChromiumHandle | null) => Promise<void>;
+  now?: () => number;
+}
+
+/**
+ * 起一个带 --remote-debugging-port 的自有 profile 实例；12s 内不就绪 → 清理自己的进程并抛错（调用方可换下一条路）。
+ * 子进程提前退出 = 参数被转交给既有实例（profile 正被一个专用浏览器窗口占用）→ 抛 cdp-profile-busy，不再重试撞同一个窗口。
+ * 超时两轮都失败 → cdp-launch-failed（不能在 closeChromium 杀进程之后用 exitCode 判早退，否则超时会被误判为占用）。
+ */
+export async function launchChromium(
+  browser: BrowserCandidate,
+  signal: AbortSignal,
+  deps: LaunchDeps = {},
+): Promise<ChromiumHandle> {
+  const spawnFn = deps.spawn ?? spawn;
+  const isReady = deps.cdpReady ?? cdpReady;
+  const portOf = deps.freePort ?? freePort;
+  const sleep = deps.sleep ?? sleepOrAbort;
+  const close = deps.close ?? closeChromium;
+  const now = deps.now ?? Date.now;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const port = await freePort();
+    const port = await portOf();
     const profile = ownProfileDir(browser.id);
-    const child = spawn(
+    const child = spawnFn(
       browser.exe,
       [`--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", PAGE_URL],
       { detached: false, stdio: "ignore", windowsHide: false },
     );
     const handle: ChromiumHandle = { browserId: browser.id, pid: child.pid ?? -1, port, child };
-    const deadline = Date.now() + CDP_READY_MS;
-    while (Date.now() < deadline) {
-      if (child.exitCode !== null) break; // 转交给既有实例后父进程退出 → 我们没有自己的进程
-      if (await cdpReady(port)) return handle;
+    const deadline = now() + CDP_READY_MS;
+    let exitedEarly = false;
+    while (now() < deadline) {
+      if (child.exitCode !== null) {
+        exitedEarly = true;
+        break; // 转交给既有实例后父进程退出 → 我们没有自己的进程
+      }
+      if (await isReady(port)) return handle;
       try {
-        await sleepOrAbort(POLL_MS, signal);
+        await sleep(POLL_MS, signal);
       } catch {
-        await closeChromium(handle); // 用户取消（Esc/关窗/超时）
+        await close(handle); // 用户取消（Esc/关窗/超时）
         throw new Error("aborted");
       }
     }
-    await closeChromium(handle);
+    // 必须在 close 之前判定：closeChromium 会杀死仍存活的子进程，之后 exitCode/signalCode 必非 null
+    const earlyExit = exitedEarly || child.exitCode !== null || child.signalCode !== null;
+    await close(handle);
     if (signal.aborted) throw new Error("aborted");
+    if (earlyExit) throw new Error("cdp-profile-busy");
   }
   throw new Error("cdp-launch-failed");
 }
@@ -569,6 +600,21 @@ async function createPageTarget(port: number, signal: AbortSignal): Promise<any 
     return null;
   }
   return targetId ? { webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${targetId}` } : null;
+}
+
+/** 让控制台页真正开始加载（CDP 就绪 ≠ 页面已加载）：找到/新建 bailian 页并导航一次，触发 SSO 跳转；失败不致命。 */
+export async function primeChromiumPage(port: number, signal: AbortSignal): Promise<void> {
+  try {
+    const target = (await pageTarget(port)) ?? (await createPageTarget(port, signal));
+    const wsUrl = typeof target?.webSocketDebuggerUrl === "string" ? target.webSocketDebuggerUrl : "";
+    if (!wsUrl) return;
+    await cdpCaller(wsUrl, signal, async (call) => {
+      await call("Page.enable");
+      await call("Page.navigate", { url: PAGE_URL });
+    });
+  } catch {
+    /* 导航失败不影响后续每 2s 轮询 Cookie */
+  }
 }
 
 /** 读一次 cookie 罐（CDP Network.getCookies 含 HttpOnly）；拿不到 → null，由调用方继续轮询。 */

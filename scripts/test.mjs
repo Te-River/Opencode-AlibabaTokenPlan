@@ -737,6 +737,17 @@ const serverBundle = await build({
 });
 const server = await import(`data:text/javascript;base64,${Buffer.from(serverBundle.outputFiles[0].text).toString("base64")}`);
 
+const browsersBundle = await build({
+  entryPoints: ["src/core/quota/browsers.ts"],
+  bundle: true,
+  platform: "node",
+  format: "esm",
+  target: "node22",
+  write: false,
+  logLevel: "silent",
+});
+const browsers = await import(`data:text/javascript;base64,${Buffer.from(browsersBundle.outputFiles[0].text).toString("base64")}`);
+
 test("server 一帧：月额度 / 周期 / 点数同代；5s 内命中缓存整份返回旧代；档位缺失 → 点数 null 并提示", () =>
   withIsolatedState({ ATP_STATE_ROOT: "server-generation", ATP_STATE_DIR: "server-generation-cache" }, async () => {
     const T0 = Date.parse("2026-11-16T12:00:00.000Z");
@@ -1917,11 +1928,13 @@ test("quota-cache 回放：读回一律标 source=cache（陈旧数据不冒充�
     assert.equal(back.source, "cache");
   }));
 
-test("凭证：401 后先试一次静默自愈，失败进 6 小时冷却；冷却过后成功即无感恢复", async () => {
+test("凭证：401 后先试一次静默自愈，失败进 30 分钟冷却（recovery.json 落盘）；冷却过后成功即无感恢复", async () => {
   let restored = 0;
   let invalidated = 0;
   let recoveries = 0;
   const deadCred = { kind: "cookie", jar: "a=1; b=2", source: "browser-session" };
+  const T0 = 1_700_000_000_000;
+  const recoveryFile = path.join(process.env.ATP_STATE_ROOT, "recovery.json");
   const deps401 = {
     request: async () => {
       throw new core.GatewayError("HTTP 401: expired", "401");
@@ -1938,7 +1951,7 @@ test("凭证：401 后先试一次静默自愈，失败进 6 小时冷却；冷�
       recoveries++;
       return null;
     },
-    now: () => 1_700_000_000_000,
+    now: () => T0,
   };
   try {
     await assert.rejects(core.consoleRequest(API.subscription, {}, new AbortController().signal, deps401));
@@ -1948,9 +1961,14 @@ test("凭证：401 后先试一次静默自愈，失败进 6 小时冷却；冷�
     assert.equal(restored, 1, "自愈失败不得再读盘");
     assert.equal(await core.probeCredential(deps401), "expired");
     assert.equal(recoveries, 1, "冷却期内不得重复自愈（不再起浏览器 / PowerShell）");
-    assert.deepEqual(core.credentialRecoveryInfo(), { attemptedAt: 1_700_000_000_000, ok: false });
-    // 冷却期过后允许再试一次；这次成功 → 状态直接回到 authorized 并落盘
-    deps401.now = () => 1_700_000_000_000 + 7 * 3_600_000;
+    assert.deepEqual(core.credentialRecoveryInfo(), { attemptedAt: T0, ok: false });
+    assert.deepEqual(JSON.parse(fs.readFileSync(recoveryFile, "utf8")), { attemptedAt: T0, ok: false });
+    // 29 分钟内仍冷却；31 分钟后允许再试一次
+    deps401.now = () => T0 + 29 * 60_000;
+    assert.equal(await core.probeCredential(deps401), "expired");
+    assert.equal(recoveries, 1, "30 分钟冷却内不得重复自愈");
+    // 冷却期过后这次成功 → 状态直接回到 authorized 并落盘，清掉失败标记与 recovery.json
+    deps401.now = () => T0 + 31 * 60_000;
     deps401.recovery = async () => {
       recoveries++;
       return { kind: "cookie", jar: "fresh=1; cna=abc", source: "browser-session" };
@@ -1959,9 +1977,341 @@ test("凭证：401 后先试一次静默自愈，失败进 6 小时冷却；冷�
     assert.equal(recoveries, 2);
     assert.equal(core.credentialSource(), "browser-session");
     assert.deepEqual(core.credentialRecoveryInfo(), { attemptedAt: null, ok: null }); // 成功后清掉失败标记
+    assert.equal(fs.existsSync(recoveryFile), false, "成功后应清掉 recovery.json");
   } finally {
     await core.forgetCredential();
   }
+});
+
+test("凭证自愈：recovery.json 跨重启可读，forgetCredential 清理", () =>
+  withIsolatedState({ ATP_STATE_DIR: "recovery-persist-state", ATP_STATE_ROOT: "recovery-persist-root" }, async () => {
+    const file = path.join(process.env.ATP_STATE_ROOT, "recovery.json");
+    try {
+      fs.mkdirSync(process.env.ATP_STATE_ROOT, { recursive: true });
+      // 损坏/字段非法：容错为 null，不抛
+      fs.writeFileSync(file, "{ corrupted");
+      assert.deepEqual(core.credentialRecoveryInfo(), { attemptedAt: null, ok: null });
+      fs.writeFileSync(file, JSON.stringify({ attemptedAt: "bad", ok: false }));
+      assert.deepEqual(core.credentialRecoveryInfo(), { attemptedAt: null, ok: null });
+      // 合法文件跨重启可读；恢复后损坏则沿用当前内存值
+      fs.writeFileSync(file, JSON.stringify({ attemptedAt: 123_456_789, ok: false }));
+      assert.deepEqual(core.credentialRecoveryInfo(), { attemptedAt: 123_456_789, ok: false });
+      fs.writeFileSync(file, "{ corrupted again");
+      assert.deepEqual(core.credentialRecoveryInfo(), { attemptedAt: 123_456_789, ok: false });
+      await core.forgetCredential();
+      assert.equal(fs.existsSync(file), false);
+      assert.deepEqual(core.credentialRecoveryInfo(), { attemptedAt: null, ok: null });
+    } finally {
+      await core.forgetCredential();
+    }
+  }));
+
+test("凭证 login：失败原因透传（profile 被占用 / 启动失败 / 登录超时），多适配器保留最后一次", async () => {
+  const edge = { id: "edge", label: "Edge", exe: "edge.exe", userDataDir: null, family: "chromium" };
+  const chrome = { ...edge, id: "chrome", label: "Chrome", exe: "chrome.exe" };
+  const detectOf = (browsers, adapters) => async () => ({ browsers, adapters, preferred: adapters[0] ?? null });
+  const runLogin = (deps, adapters = ["cdp-own-profile"]) =>
+    core.login({ signal: new AbortController().signal, onProgress: () => {}, adapters, deps });
+  const handle = { browserId: "edge", pid: 1, port: 1, child: {} };
+  try {
+    const busy = await runLogin({
+      detect: detectOf([edge], ["cdp-own-profile", "manual-paste"]),
+      launch: async () => {
+        throw new Error("cdp-profile-busy");
+      },
+      close: async () => {},
+    });
+    assert.deepEqual(busy, {
+      ok: false,
+      kind: "browser-unavailable",
+      message: "Token Plan 专用浏览器窗口正在运行 · 请先关闭它再重试",
+    });
+
+    for (const reason of ["cdp-launch-failed", "boom"]) {
+      const failed = await runLogin({
+        detect: detectOf([edge], ["cdp-own-profile"]),
+        launch: async () => {
+          throw new Error(reason);
+        },
+        close: async () => {},
+      });
+      assert.deepEqual(failed, {
+        ok: false,
+        kind: "browser-unavailable",
+        message: "专用浏览器启动失败 · 请确认 Edge/Chrome 能正常打开后重试",
+      });
+    }
+
+    let closed = 0;
+    const timeout = await runLogin({
+      detect: detectOf([edge], ["cdp-own-profile"]),
+      launch: async () => handle,
+      close: async () => {
+        closed += 1;
+      },
+      waitForLogin: async () => null,
+    });
+    assert.deepEqual(timeout, { ok: false, kind: "login-timeout", message: "登录超时 · 未检测到登录成功，请重试" });
+    assert.equal(closed, 1, "失败路径必须关闭自己启动的浏览器");
+
+    let launches = 0;
+    const multi = await runLogin({
+      detect: detectOf([edge, chrome], ["cdp-own-profile"]),
+      launch: async () => {
+        launches += 1;
+        if (launches === 1) throw new Error("cdp-profile-busy");
+        return handle;
+      },
+      close: async () => {},
+      waitForLogin: async () => null,
+    });
+    assert.equal(launches, 2);
+    assert.equal(multi.kind, "login-timeout", "多适配器保留最后一次失败原因");
+
+    const generic = await runLogin({ detect: detectOf([], ["manual-paste"]) }, ["manual-paste"]);
+    assert.deepEqual(generic, {
+      ok: false,
+      kind: "browser-unavailable",
+      message: "无法自动读取登录态 · 请在 /tokenplan 粘贴 Cookie",
+    });
+
+    // 取消：开始前已 abort 与等待中 abort 均返回 已取消授权（且清理已启动浏览器）
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const cancelledBefore = await core.login({
+      signal: preAborted.signal,
+      onProgress: () => {},
+      adapters: ["cdp-own-profile"],
+      deps: { detect: detectOf([edge], ["cdp-own-profile", "manual-paste"]) },
+    });
+    assert.deepEqual(cancelledBefore, { ok: false, kind: "none", message: "已取消授权" });
+
+    const midAbort = new AbortController();
+    let closingProgress = 0;
+    let midClosed = 0;
+    const cancelledMid = await core.login({
+      signal: midAbort.signal,
+      onProgress: (p) => {
+        if (p.phase === "closing") closingProgress += 1;
+      },
+      adapters: ["cdp-own-profile"],
+      deps: {
+        detect: detectOf([edge], ["cdp-own-profile"]),
+        launch: async () => handle,
+        close: async () => {
+          midClosed += 1;
+        },
+        waitForLogin: async () => {
+          midAbort.abort();
+          return null;
+        },
+      },
+    });
+    assert.deepEqual(cancelledMid, { ok: false, kind: "none", message: "已取消授权" });
+    assert.equal(closingProgress, 1);
+    assert.equal(midClosed, 1);
+  } finally {
+    await core.forgetCredential();
+  }
+});
+
+test("browsers launchChromium：早退→cdp-profile-busy；两轮超时→cdp-launch-failed；取消→aborted", async () => {
+  const browser = { id: "edge", label: "Edge", exe: "edge.exe", userDataDir: null, family: "chromium" };
+  const fakeChild = (exitCode) => ({ pid: 4242, exitCode, signalCode: null });
+  const baseDeps = { freePort: async () => 9222, sleep: async () => {}, close: async () => {} };
+
+  // (a) 子进程提前退出（转交给既有实例）→ 第一次尝试即 cdp-profile-busy，不重试
+  let spawnsA = 0;
+  await assert.rejects(
+    browsers.launchChromium(browser, new AbortController().signal, {
+      ...baseDeps,
+      spawn: () => {
+        spawnsA += 1;
+        return fakeChild(0);
+      },
+      cdpReady: async () => false,
+      now: () => 0,
+    }),
+    /cdp-profile-busy/,
+  );
+  assert.equal(spawnsA, 1);
+
+  // (b) 两轮都等到超时：closeChromium 杀死子进程会让 exitCode 变非 null，但不得误判为 cdp-profile-busy
+  let spawnsB = 0;
+  let closesB = 0;
+  let nowB = 0;
+  await assert.rejects(
+    browsers.launchChromium(browser, new AbortController().signal, {
+      ...baseDeps,
+      spawn: () => {
+        spawnsB += 1;
+        return fakeChild(null);
+      },
+      cdpReady: async () => false,
+      close: async (handle) => {
+        closesB += 1;
+        if (handle && handle.child) handle.child.exitCode = 1; // 模拟 closeChromium 杀进程后的状态
+      },
+      now: () => {
+        nowB += 15_000;
+        return nowB;
+      },
+    }),
+    (error) => error.message === "cdp-launch-failed",
+  );
+  assert.equal(spawnsB, 2, "超时应重试一轮");
+  assert.equal(closesB, 2);
+
+  // (c) 取消 → aborted
+  let closesC = 0;
+  const controller = new AbortController();
+  await assert.rejects(
+    browsers.launchChromium(browser, controller.signal, {
+      ...baseDeps,
+      spawn: () => fakeChild(null),
+      cdpReady: async () => false,
+      close: async () => {
+        closesC += 1;
+      },
+      sleep: async () => {
+        controller.abort();
+        throw new Error("aborted");
+      },
+      now: () => 0,
+    }),
+    /aborted/,
+  );
+  assert.equal(closesC, 1);
+});
+
+test("凭证 recoverFromBrowser：首罐有效直接成功；jar 不变不重复探针；jar 变化才探针并返回", async () => {
+  const chromium = { id: "edge", label: "Edge", exe: "edge.exe", userDataDir: null, family: "chromium" };
+  const handle = { browserId: "edge", pid: 1, port: 9222, child: {} };
+  const baseDeps = (overrides) => ({
+    detect: async () => ({ browsers: [chromium], adapters: ["cdp-own-profile"], preferred: "cdp-own-profile" }),
+    launch: async () => handle,
+    prime: async () => {},
+    userAgent: async () => "UA/1",
+    ...overrides,
+  });
+
+  // (a) 首罐有效：一次读取/一次探针即成功，无 sleep
+  let reads = 0;
+  let probes = 0;
+  let sleeps = 0;
+  let closes = 0;
+  let cred = await core.recoverFromBrowser(
+    baseDeps({
+      readChromium: async () => {
+        reads += 1;
+        return "a=1; b=2";
+      },
+      probe: async (c) => {
+        probes += 1;
+        assert.equal(c.jar, "a=1; b=2");
+        return { ok: true };
+      },
+      sleep: async () => {
+        sleeps += 1;
+      },
+      close: async () => {
+        closes += 1;
+      },
+    }),
+  );
+  assert.deepEqual(cred, { kind: "cookie", jar: "a=1; b=2", source: "browser-session", ua: "UA/1" });
+  assert.equal(reads, 1);
+  assert.equal(probes, 1);
+  assert.equal(sleeps, 0);
+  assert.equal(closes, 1, "finally 必须关闭自有浏览器");
+
+  // (b)(c) 首罐失败；jar 不变不重复探针；jar 变化后探针成功返回新 cred
+  const jars = ["j1", "j1", "j2"];
+  reads = 0;
+  probes = 0;
+  sleeps = 0;
+  closes = 0;
+  const probedJars = [];
+  cred = await core.recoverFromBrowser(
+    baseDeps({
+      readChromium: async () => jars[Math.min(reads++, jars.length - 1)],
+      probe: async (c) => {
+        probes += 1;
+        probedJars.push(c.jar);
+        return { ok: c.jar === "j2" };
+      },
+      sleep: async () => {
+        sleeps += 1;
+      },
+      close: async () => {
+        closes += 1;
+      },
+    }),
+  );
+  assert.deepEqual(probedJars, ["j1", "j2"], "jar 不变不得重复探针");
+  assert.equal(probes, 2);
+  assert.equal(reads, 3);
+  assert.equal(sleeps, 2);
+  assert.deepEqual(cred, { kind: "cookie", jar: "j2", source: "browser-session", ua: "UA/1" });
+  assert.equal(closes, 1);
+});
+
+test("凭证 recoverFromBrowser：超时返回 null 并关闭浏览器（finally）", async () => {
+  const chromium = { id: "edge", label: "Edge", exe: "edge.exe", userDataDir: null, family: "chromium" };
+  const handle = { browserId: "edge", pid: 1, port: 9222, child: {} };
+  let closes = 0;
+  const cred = await core.recoverFromBrowser({
+    timeoutMs: 30,
+    detect: async () => ({ browsers: [chromium], adapters: ["cdp-own-profile"], preferred: "cdp-own-profile" }),
+    launch: async () => handle,
+    prime: async () => {},
+    readChromium: async () => "same=1",
+    userAgent: async () => "UA/1",
+    probe: async () => ({ ok: false, kind: "unauthorized", message: "x" }),
+    close: async () => {
+      closes += 1;
+    },
+  });
+  assert.equal(cred, null);
+  assert.equal(closes, 1, "超时路径也必须关闭自有浏览器");
+});
+
+test("凭证 recoverFromBrowser：firefox-sqlite 优先成功不启动浏览器；无 Cookie 时回退 cdp", async () => {
+  const firefox = { id: "firefox", label: "Firefox", exe: "firefox.exe", userDataDir: "D:/ff", family: "firefox" };
+  const chromium = { id: "edge", label: "Edge", exe: "edge.exe", userDataDir: null, family: "chromium" };
+  const handle = { browserId: "edge", pid: 1, port: 9222, child: {} };
+  let launched = 0;
+
+  const ffCred = await core.recoverFromBrowser({
+    detect: async () => ({ browsers: [firefox, chromium], adapters: ["firefox-sqlite", "cdp-own-profile"], preferred: "firefox-sqlite" }),
+    readFirefox: async () => "ff=1; x=2",
+    probe: async (c) => ({ ok: c.source === "firefox" }),
+    launch: async () => {
+      launched += 1;
+      return handle;
+    },
+    close: async () => {},
+  });
+  assert.deepEqual(ffCred, { kind: "cookie", jar: "ff=1; x=2", source: "firefox" });
+  assert.equal(launched, 0, "firefox 成功时不得启动浏览器");
+
+  launched = 0;
+  const fallback = await core.recoverFromBrowser({
+    detect: async () => ({ browsers: [firefox, chromium], adapters: ["firefox-sqlite", "cdp-own-profile"], preferred: "cdp-own-profile" }),
+    readFirefox: async () => null,
+    probe: async (c) => ({ ok: c.source === "browser-session" }),
+    launch: async () => {
+      launched += 1;
+      return handle;
+    },
+    prime: async () => {},
+    readChromium: async () => "cd=1; y=2",
+    userAgent: async () => null,
+    sleep: async () => {},
+    close: async () => {},
+  });
+  assert.equal(launched, 1, "firefox 无 Cookie 时回退 cdp 自有 profile");
+  assert.deepEqual(fallback, { kind: "cookie", jar: "cd=1; y=2", source: "browser-session" });
 });
 
 // ═════════════════ A6-7 detect()：候选表 + 假 home 目录 ═════════════════
@@ -2211,7 +2561,7 @@ async function advanceWait(harness, seconds) {
 
 function sampleGuiPanel() {
   return {
-    version: "0.3.9",
+    version: "0.4.0",
     fetchedAt: new Date(2026, 0, 2, 3, 4, 5).toISOString(),
     fromCache: false,
     auth: { state: "none", source: null, storage: "none", recovery: { attemptedAt: null, ok: null } },
@@ -2627,7 +2977,7 @@ guiTest("GUI store：非 2xx 按 res.json.message → res.json.data.message → 
     [undefined, "Server 未连接，稍后重试"],
   ];
   for (const [json, expected] of cases) {
-    const env = createGuiStore((_rpcId, method) => (method === "status" ? rpcErr(json, 400) : rpcOk(defaultGuiOutput(method))));
+    const env = createGuiStore((_rpcId, method) => (method === "status" ? rpcErr(json, 500) : rpcOk(defaultGuiOutput(method))));
     try {
       await env.harness.flush();
       assert.equal(env.store.state.error, expected, JSON.stringify(json));
@@ -2637,6 +2987,85 @@ guiTest("GUI store：非 2xx 按 res.json.message → res.json.data.message → 
     } finally {
       env.cleanup();
     }
+  }
+});
+
+guiTest("GUI store：status 400/404 未就绪竞态短退避重试，成功前不显示错误", async () => {
+  let attempts = 0;
+  const env = createGuiStore((_rpcId, method) => {
+    if (method !== "status") return rpcOk(defaultGuiOutput(method));
+    attempts += 1;
+    if (attempts === 1) return rpcErr({ message: "RPC not ready" }, 400);
+    if (attempts === 2) return rpcErr({ message: "RPC not found" }, 404);
+    return rpcOk(sampleGuiPanel());
+  });
+  try {
+    await env.harness.flush();
+    assert.equal(env.calls("status").length, 1);
+    assert.equal(env.store.state.error, null);
+    assert.equal(env.store.state.refreshing, true);
+    assert.equal(env.harness.waits.filter((w) => w.seconds === 0.5).length, 1);
+    await advanceWait(env.harness, 0.5);
+    assert.equal(env.calls("status").length, 2);
+    assert.equal(env.store.state.error, null);
+    assert.equal(env.harness.waits.filter((w) => w.seconds === 1.5).length, 1);
+    await advanceWait(env.harness, 1.5);
+    assert.equal(env.calls("status").length, 3);
+    await env.harness.flush();
+    assert.equal(env.store.state.data.version, "0.4.0");
+    assert.equal(env.store.state.error, null);
+    assert.equal(env.store.state.refreshing, false);
+    assert.equal(env.toasts.length, 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+guiTest("GUI store：status 400 重试 2 次仍失败才显示错误；非 400/404 不重试", async () => {
+  const env = createGuiStore((_rpcId, method) =>
+    method === "status" ? rpcErr({ message: "not ready" }, 400) : rpcOk(defaultGuiOutput(method)),
+  );
+  try {
+    await env.harness.flush();
+    assert.equal(env.store.state.error, null);
+    await advanceWait(env.harness, 0.5);
+    assert.equal(env.store.state.error, null);
+    await advanceWait(env.harness, 1.5);
+    await env.harness.flush();
+    assert.equal(env.calls("status").length, 3);
+    assert.equal(env.store.state.error, "not ready");
+    assert.equal(env.store.state.data, null);
+    assert.equal(env.store.state.refreshing, false);
+  } finally {
+    env.cleanup();
+  }
+  const direct = createGuiStore((_rpcId, method) =>
+    method === "status" ? rpcErr({ message: "boom" }, 500) : rpcOk(defaultGuiOutput(method)),
+  );
+  try {
+    await direct.harness.flush();
+    assert.equal(direct.calls("status").length, 1);
+    assert.equal(direct.store.state.error, "boom");
+    assert.equal(direct.store.state.refreshing, false);
+  } finally {
+    direct.cleanup();
+  }
+  // 退避等待期间 dispose：不再发起重试，也不写 error
+  const disposedEnv = createGuiStore((_rpcId, method) =>
+    method === "status" ? rpcErr({ message: "not ready" }, 400) : rpcOk(defaultGuiOutput(method)),
+  );
+  try {
+    await disposedEnv.harness.flush();
+    assert.equal(disposedEnv.calls("status").length, 1);
+    assert.equal(disposedEnv.harness.waits.filter((w) => w.seconds === 0.5).length, 1);
+    disposedEnv.store.dispose();
+    const callsBefore = disposedEnv.calls("status").length;
+    await advanceWait(disposedEnv.harness, 0.5);
+    await disposedEnv.harness.flush();
+    assert.equal(disposedEnv.calls("status").length, callsBefore);
+    assert.equal(disposedEnv.store.state.error, null);
+  } finally {
+    disposedEnv.cleanup();
   }
 });
 
@@ -2671,7 +3100,7 @@ guiTest("GUI store：refresh 进行中重入被忽略（不并发、不提前清
     first.resolve(rpcOk(sampleGuiPanel()));
     pending = null;
     await env.harness.flush();
-    assert.equal(env.store.state.data.version, "0.3.9");
+    assert.equal(env.store.state.data.version, "0.4.0");
     assert.equal(env.store.state.refreshing, false);
 
     const second = deferred();
@@ -2898,7 +3327,7 @@ guiTest("GUI store：loginStart 失败（reject / ok:false / 非 2xx）文案与
   }
 });
 
-guiTest("GUI store：loginState RPC 失败写授权状态查询失败并停止轮询", async () => {
+guiTest("GUI store：loginState 连续 3 次（非 400/404）失败才停止轮询并写授权状态查询失败", async () => {
   const env = createGuiStore((_rpcId, method) => {
     if (method === "status") return rpcOk(sampleGuiPanel());
     if (method === "loginStart") return rpcOk({ ok: true });
@@ -2909,10 +3338,61 @@ guiTest("GUI store：loginState RPC 失败写授权状态查询失败并停止�
     await env.harness.flush();
     await env.store.startLogin("cdp-own-profile");
     await env.harness.flush();
+    assert.equal(env.calls("loginState").length, 1);
+    assert.equal(env.store.state.authError, null); // 第 1 次失败容忍
+    assert.equal(env.store.state.busy, true);
+    await advanceWait(env.harness, 1);
+    assert.equal(env.calls("loginState").length, 2);
+    assert.equal(env.store.state.authError, null); // 第 2 次失败容忍
+    await advanceWait(env.harness, 1);
+    assert.equal(env.calls("loginState").length, 3); // 第 3 次失败停止
     assert.equal(env.store.state.authError, "授权状态查询失败：boom");
     assert.equal(env.store.state.login, null);
     assert.equal(env.store.state.busy, false);
+    assert.equal(env.harness.waits.filter((w) => w.seconds === 1).length, 0);
+  } finally {
+    env.cleanup();
+  }
+});
+
+guiTest("GUI store：loginState 瞬时失败与 400 未就绪不打断轮询，成功后失败计数清零", async () => {
+  const replies = [
+    rpcErr({ message: "RPC not ready" }, 400), // 未就绪：不计失败
+    rpcErr({ message: "boom1" }, 500), // 失败 1
+    rpcOk({ active: true, done: false, phase: "waiting-login", secondsLeft: 100 }), // 成功清零
+    rpcErr({ message: "boom2" }, 500), // 失败 1
+    rpcErr({ message: "boom3" }, 500), // 失败 2
+    rpcErr({ message: "boom4" }, 500), // 失败 3 → 停
+  ];
+  let index = 0;
+  const env = createGuiStore((_rpcId, method) => {
+    if (method === "status") return rpcOk(sampleGuiPanel());
+    if (method === "loginStart") return rpcOk({ ok: true });
+    if (method === "loginState") return replies[Math.min(index++, replies.length - 1)];
+    return rpcOk({ ok: true });
+  });
+  try {
+    await env.harness.flush();
+    await env.store.startLogin("cdp-own-profile");
+    await env.harness.flush();
     assert.equal(env.calls("loginState").length, 1);
+    assert.deepEqual(env.store.state.login, { active: true, done: false, phase: "launching" });
+    assert.equal(env.store.state.busy, true);
+    await advanceWait(env.harness, 1); // poll 2: boom1（容忍）
+    assert.equal(env.calls("loginState").length, 2);
+    assert.equal(env.store.state.busy, true);
+    await advanceWait(env.harness, 1); // poll 3: 成功 → 计数清零
+    assert.equal(env.calls("loginState").length, 3);
+    assert.deepEqual(env.store.state.login, replies[2].json.output);
+    await advanceWait(env.harness, 1); // poll 4: boom2（1）
+    await advanceWait(env.harness, 1); // poll 5: boom3（2）
+    assert.equal(env.store.state.authError, null);
+    assert.equal(env.store.state.busy, true);
+    await advanceWait(env.harness, 1); // poll 6: boom4（3）→ 停
+    assert.equal(env.calls("loginState").length, 6);
+    assert.equal(env.store.state.authError, "授权状态查询失败：boom4");
+    assert.equal(env.store.state.login, null);
+    assert.equal(env.store.state.busy, false);
     assert.equal(env.harness.waits.filter((w) => w.seconds === 1).length, 0);
   } finally {
     env.cleanup();
@@ -3168,6 +3648,145 @@ guiTest("GUI store：setView 更新视图状态并 Fire；dispose 后不再 Fire
   }
 });
 
+guiTest("GUI store：quickAuth 首选非 manual-paste 直接 startLogin；manual-paste/无首选/detect 失败展开列表", async () => {
+  const run = async (detection, detectError) => {
+    const env = createGuiStore((_rpcId, method) => {
+      if (method === "status") return rpcOk(sampleGuiPanel());
+      if (method === "detect") return detectError ? detectError() : rpcOk(detection);
+      if (method === "loginStart") return rpcOk({ ok: true });
+      if (method === "loginState") return rpcOk({ active: true, done: false, phase: "waiting-login" });
+      return rpcOk({ ok: true });
+    });
+    try {
+      await env.harness.flush();
+      await env.store.quickAuth();
+      await env.harness.flush();
+      return {
+        detect: env.calls("detect").length,
+        loginStart: env.calls("loginStart").map((c) => c.input),
+        showAdapters: env.store.state.showAdapters,
+        authError: env.store.state.authError,
+        busy: env.store.state.busy,
+      };
+    } finally {
+      env.cleanup();
+    }
+  };
+
+  const preferred = await run({ browsers: [], adapters: ["cdp-own-profile", "manual-paste"], preferred: "cdp-own-profile" });
+  assert.equal(preferred.detect, 1);
+  assert.deepEqual(preferred.loginStart, [{ adapter: "cdp-own-profile" }]);
+  assert.equal(preferred.showAdapters, false);
+  assert.equal(preferred.busy, true);
+
+  for (const detection of [
+    { browsers: [], adapters: ["manual-paste"], preferred: "manual-paste" },
+    { browsers: [], adapters: ["manual-paste"], preferred: null },
+    { browsers: [], adapters: [], preferred: null },
+  ]) {
+    const res = await run(detection);
+    assert.equal(res.detect, 1);
+    assert.deepEqual(res.loginStart, []);
+    assert.equal(res.showAdapters, true);
+    assert.equal(res.busy, false);
+  }
+
+  const failed = await run(null, () => rpcErr({ message: "detect boom" }));
+  assert.equal(failed.detect, 1);
+  assert.deepEqual(failed.loginStart, []);
+  assert.equal(failed.showAdapters, true, "detect 失败也展开列表让用户看到错误");
+  assert.equal(failed.authError, "无法检测浏览器：detect boom");
+
+  // 双击/重入：detect 进行中 busy=true，第二次 quickAuth / reauthorize 不得再发 RPC
+  const gate = deferred();
+  let detectCalls = 0;
+  const busyEnv = createGuiStore((_rpcId, method) => {
+    if (method === "status") return rpcOk(sampleGuiPanel());
+    if (method === "detect") {
+      detectCalls += 1;
+      return gate.promise;
+    }
+    return rpcOk(defaultGuiOutput(method));
+  });
+  try {
+    await busyEnv.harness.flush();
+    const first = busyEnv.store.quickAuth();
+    assert.equal(busyEnv.store.state.busy, true);
+    await busyEnv.store.quickAuth();
+    await busyEnv.store.reauthorize();
+    assert.equal(detectCalls, 1);
+    assert.equal(busyEnv.calls("loginStart").length, 0);
+    gate.resolve(rpcOk({ browsers: [], adapters: ["manual-paste"], preferred: "manual-paste" }));
+    await first;
+    await busyEnv.harness.flush();
+    assert.equal(busyEnv.store.state.busy, false);
+    assert.equal(busyEnv.store.state.showAdapters, true);
+  } finally {
+    busyEnv.cleanup();
+  }
+});
+
+guiTest("GUI store：reauthorize 先 forget 再 detect→首选自动 startLogin；forget 失败保留错误不继续", async () => {
+  const env = createGuiStore((_rpcId, method) => {
+    if (method === "status") return rpcOk(sampleGuiPanel());
+    if (method === "forget") return rpcOk({ ok: true });
+    if (method === "detect") return rpcOk({ browsers: [], adapters: ["cdp-own-profile", "manual-paste"], preferred: "cdp-own-profile" });
+    if (method === "loginStart") return rpcOk({ ok: true });
+    if (method === "loginState") return rpcOk({ active: true, done: false });
+    return rpcOk({ ok: true });
+  });
+  try {
+    await env.harness.flush();
+    await env.store.reauthorize();
+    await env.harness.flush();
+    const order = env.rpcCalls.filter((c) => ["forget", "detect", "loginStart"].includes(c.method)).map((c) => c.method);
+    assert.deepEqual(order.slice(0, 3), ["forget", "detect", "loginStart"]);
+    assert.deepEqual(env.calls("loginStart").map((c) => c.input), [{ adapter: "cdp-own-profile" }]);
+    assert.equal(env.store.state.showAdapters, false);
+  } finally {
+    env.cleanup();
+  }
+
+  for (const [reply, expected] of [
+    [() => rpcOk({ ok: false, message: "清除凭证失败 · 请重试" }), "清除凭证失败 · 请重试"],
+    [() => rpcErr({ message: "清除失败" }), "退出登录失败：清除失败"],
+  ]) {
+    const bad = createGuiStore((_rpcId, method) => {
+      if (method === "status") return rpcOk(sampleGuiPanel());
+      if (method === "forget") return reply();
+      return rpcOk(defaultGuiOutput(method));
+    });
+    try {
+      await bad.harness.flush();
+      await bad.store.reauthorize();
+      await bad.harness.flush();
+      assert.equal(bad.store.state.authError, expected);
+      assert.equal(bad.calls("detect").length, 0, "forget 失败不得继续 detect/登录");
+      assert.equal(bad.calls("loginStart").length, 0);
+      assert.equal(bad.store.state.showAdapters, false);
+    } finally {
+      bad.cleanup();
+    }
+  }
+
+  // forget 成功但首选是 manual-paste → 展开列表
+  const list = createGuiStore((_rpcId, method) => {
+    if (method === "status") return rpcOk(sampleGuiPanel());
+    if (method === "forget") return rpcOk({ ok: true });
+    if (method === "detect") return rpcOk({ browsers: [], adapters: ["manual-paste"], preferred: "manual-paste" });
+    return rpcOk(defaultGuiOutput(method));
+  });
+  try {
+    await list.harness.flush();
+    await list.store.reauthorize();
+    await list.harness.flush();
+    assert.equal(list.calls("loginStart").length, 0);
+    assert.equal(list.store.state.showAdapters, true);
+  } finally {
+    list.cleanup();
+  }
+});
+
 // ───────────── gui/init.js ─────────────
 
 function walkUi(value, visit) {
@@ -3383,7 +4002,7 @@ guiTest("GUI init：面板/设置页/dialog 渲染同步返回 ui 节点，Memo 
     assert.equal(memoCalls[0].version, env.version());
     assert.ok(memoCalls[0].version >= 1);
     const panelText = uiStrings(panelNode).join("\n");
-    for (const expected of ["Token Plan", "v0.3.9", "套餐", "月额度", "近 7 天", "近 5 小时", "模型折扣", "授权"]) {
+    for (const expected of ["Token Plan", "v0.4.0", "套餐", "月额度", "近 7 天", "近 5 小时", "模型折扣", "授权"]) {
       assert.ok(panelText.includes(expected), `面板缺少文案 ${expected}`);
     }
     assert.ok(panelText.includes("≈32,655/45,000"), "credits.exact=false 应带 ≈");
@@ -3601,6 +4220,255 @@ guiTest("GUI init：折扣行显示现价/原价（effective/regular），缺失
   }
 });
 
+guiTest("GUI init：进度条为满宽分段 row（ui.box 百分比宽度 sum≈100%，语义色 surface-inverse/surface-3/周期色）", async () => {
+  const panel = sampleGuiPanel();
+  panel.quota.window.usedPercent = 50;
+  panel.usage.weekUsedPercent = 25;
+  panel.usage.fiveHourUsedPercent = 4.5;
+  const env = await setupGuiInit({ rpc: (_rpcId, method) => rpcOk(method === "status" ? panel : defaultGuiOutput(method)) });
+  try {
+    const view = { dark: true, reducedMotion: false, Memo: (_k, _v, build) => build(), Handler: (fn) => fn };
+    const node = env.registered.panels[0].render(view, { sessionId: "s" });
+    const bars = [];
+    walkUi(node, (uiNode) => {
+      if (uiNode.__ui === "row" && uiNode.args[0] && uiNode.args[0].w === "full" && uiNode.args[0].h === 8) {
+        bars.push(uiNode);
+      }
+    });
+    assert.equal(bars.length, 3, "三张指标卡各一条满宽进度条");
+    for (const bar of bars) {
+      assert.equal(bar.args[0].radius, 4);
+      assert.equal(bar.args[0].clip, 4);
+      assert.equal(bar.args[0].gap, 0);
+      const boxes = bar.args[1];
+      assert.ok(Array.isArray(boxes) && boxes.length > 0);
+      let sum = 0;
+      for (const box of boxes) {
+        assert.equal(box.__ui, "box");
+        assert.equal(box.args[0].h, 8);
+        assert.match(box.args[0].w, /^\d+\.\d{3}%$/);
+        sum += Number.parseFloat(box.args[0].w);
+      }
+      assert.ok(Math.abs(sum - 100) < 0.01, `宽度和 ${sum} 应≈100`);
+    }
+    const fills = bars.map((bar) => bar.args[1].map((box) => box.args[0].fill));
+    assert.deepEqual(fills[0], ["surface-inverse", "surface-3"]);
+    assert.deepEqual(fills[1], ["surface-inverse", "status-warning", "surface-3"]);
+    assert.deepEqual(fills[2], ["surface-inverse", "#56B6C2", "surface-3"]);
+    const widths = (index) => bars[index].args[1].map((box) => Number.parseFloat(box.args[0].w));
+    assert.deepEqual(widths(0), [50, 50]);
+    assert.deepEqual(widths(1), [50, 25, 25]);
+    assert.deepEqual(widths(2), [50, 6.25, 43.75]);
+    // 进度条不再用 ui.rich 画 █/▒/░ 字符条（仅来源链接可用 rich）
+    let charBars = 0;
+    walkUi(node, (uiNode) => {
+      if (uiNode.__ui === "rich" && Array.isArray(uiNode.args[0])) {
+        if (uiNode.args[0].some((seg) => seg && typeof seg === "object" && /[█▒░]/.test(String(seg.text ?? "")))) charBars += 1;
+      }
+    });
+    assert.equal(charBars, 0);
+
+    // 非整百分比边界：usedPercent 12.6 / week 1.2 / 5h 35.6 的段宽与颜色
+    const p2 = sampleGuiPanel();
+    p2.quota.window.usedPercent = 12.6;
+    p2.usage.weekUsedPercent = 1.2;
+    p2.usage.fiveHourUsedPercent = 35.6;
+    const env2 = await setupGuiInit({ rpc: (_rpcId, method) => rpcOk(method === "status" ? p2 : defaultGuiOutput(method)) });
+    try {
+      const node2 = env2.registered.panels[0].render(view, { sessionId: "s" });
+      const bars2 = [];
+      walkUi(node2, (uiNode) => {
+        if (uiNode.__ui === "row" && uiNode.args[0] && uiNode.args[0].w === "full" && uiNode.args[0].h === 8) {
+          bars2.push(uiNode);
+        }
+      });
+      assert.equal(bars2.length, 3);
+      const widths2 = (index) => bars2[index].args[1].map((box) => Number.parseFloat(box.args[0].w));
+      assert.deepEqual(widths2(0), [87.5, 12.5]);
+      assert.deepEqual(widths2(1), [87.5, 6.25, 6.25]);
+      assert.deepEqual(widths2(2), [87.5, 12.5]);
+      assert.deepEqual(bars2[0].args[1].map((box) => box.args[0].fill), ["surface-inverse", "surface-3"]);
+      assert.deepEqual(bars2[1].args[1].map((box) => box.args[0].fill), ["surface-inverse", "status-warning", "surface-3"]);
+      assert.deepEqual(bars2[2].args[1].map((box) => box.args[0].fill), ["surface-inverse", "#56B6C2"]);
+      for (const bar of bars2) {
+        const sum = bar.args[1].reduce((acc, box) => acc + Number.parseFloat(box.args[0].w), 0);
+        assert.ok(Math.abs(sum - 100) < 0.01, `宽度和 ${sum} 应≈100`);
+      }
+    } finally {
+      env2.restore();
+    }
+  } finally {
+    env.restore();
+  }
+});
+
+guiTest("GUI init：授权/重新授权一键拉起首选适配器，更多授权方式展开列表，粘贴 Cookie 仍可切换", async () => {
+  const view = { dark: true, reducedMotion: false, Memo: (_k, _v, build) => build(), Handler: (fn) => fn };
+  const detection = { browsers: [], adapters: ["cdp-own-profile", "manual-paste"], preferred: "cdp-own-profile" };
+  const env = await setupGuiInit({
+    rpc: (_rpcId, method) => {
+      if (method === "status") return rpcOk(sampleGuiPanel());
+      if (method === "detect") return rpcOk(detection);
+      if (method === "loginStart") return rpcOk({ ok: true });
+      if (method === "loginState") return rpcOk({ active: true, done: false, phase: "waiting-login" });
+      return rpcOk({ ok: true });
+    },
+  });
+  try {
+    let node = env.registered.panels[0].render(view, { sessionId: "s" });
+    const authBtn = uiButtons(node).find((button) => button.text === "授权");
+    assert.ok(authBtn, "找不到授权按钮");
+    authBtn.onPress();
+    await env.harness.flush();
+    const loginStarts = env.events.filter((e) => e[0] === "rpc" && e[2] === "loginStart").map((e) => e[3]);
+    assert.deepEqual(loginStarts, [{ adapter: "cdp-own-profile" }], "一键授权应直接 startLogin(preferred)");
+    assert.equal(env.events.some((e) => e[0] === "rpc" && e[2] === "detect"), true);
+
+    node = env.registered.panels[0].render(view, { sessionId: "s" });
+    const cancelBtn = uiButtons(node).find((button) => button.text === "取消");
+    assert.ok(cancelBtn, "登录中应显示取消");
+    cancelBtn.onPress();
+    await env.harness.flush();
+
+    node = env.registered.panels[0].render(view, { sessionId: "s" });
+    const moreBtn = uiButtons(node).find((button) => button.text === "更多授权方式");
+    assert.ok(moreBtn, "找不到更多授权方式");
+    moreBtn.onPress();
+    await env.harness.flush();
+    node = env.registered.panels[0].render(view, { sessionId: "s" });
+    const texts = uiButtons(node).map((b) => b.text).join("|");
+    assert.match(texts, /启动浏览器登录（推荐）/);
+    assert.match(texts, /粘贴 Cookie/);
+
+    uiButtons(node).find((button) => button.text === "粘贴 Cookie").onPress();
+    node = env.registered.panels[0].render(view, { sessionId: "s" });
+    let field = null;
+    walkUi(node, (uiNode) => {
+      if (uiNode.__ui === "field") field = uiNode;
+    });
+    assert.ok(field, "粘贴 Cookie 应展开输入框");
+  } finally {
+    env.restore();
+  }
+});
+
+guiTest("GUI init：已授权卡「重新授权」一键走 forget→detect→startLogin(preferred)，「更多授权方式」非破坏性展开列表", async () => {
+  const view = { dark: true, reducedMotion: false, Memo: (_k, _v, build) => build(), Handler: (fn) => fn };
+  const makePanel = () => {
+    const panel = sampleGuiPanel();
+    panel.auth = { state: "authorized", source: "browser-session", storage: "dpapi", recovery: { attemptedAt: null, ok: null } };
+    return panel;
+  };
+  const detection = { browsers: [], adapters: ["cdp-own-profile", "manual-paste"], preferred: "cdp-own-profile" };
+  const env = await setupGuiInit({
+    rpc: (_rpcId, method) => {
+      if (method === "status") return rpcOk(makePanel());
+      if (method === "forget") return rpcOk({ ok: true });
+      if (method === "detect") return rpcOk(detection);
+      if (method === "loginStart") return rpcOk({ ok: true });
+      if (method === "loginState") return rpcOk({ active: true, done: false, phase: "waiting-login" });
+      return rpcOk({ ok: true });
+    },
+  });
+  try {
+    let node = env.registered.panels[0].render(view, { sessionId: "s" });
+    const reauthBtn = uiButtons(node).find((button) => button.text === "重新授权");
+    assert.ok(reauthBtn, "找不到重新授权按钮");
+    reauthBtn.onPress();
+    await env.harness.flush();
+    const methods = env.events.filter((e) => e[0] === "rpc").map((e) => e[2]);
+    const forgetAt = methods.indexOf("forget");
+    const detectAt = methods.indexOf("detect");
+    const startAt = methods.indexOf("loginStart");
+    assert.ok(forgetAt >= 0 && detectAt > forgetAt && startAt > detectAt, "顺序应为 forget → detect → loginStart");
+    assert.deepEqual(
+      env.events.filter((e) => e[0] === "rpc" && e[2] === "loginStart").map((e) => e[3]),
+      [{ adapter: "cdp-own-profile" }],
+    );
+  } finally {
+    env.restore();
+  }
+
+  // 更多授权方式（已授权卡）：非破坏性 detect + 展开列表，不清凭证、不自动登录
+  const env2 = await setupGuiInit({
+    rpc: (_rpcId, method) => {
+      if (method === "status") return rpcOk(makePanel());
+      if (method === "detect") return rpcOk(detection);
+      if (method === "loginStart") return rpcOk({ ok: true });
+      if (method === "loginState") return rpcOk({ active: true, done: false, phase: "waiting-login" });
+      return rpcOk({ ok: true });
+    },
+  });
+  try {
+    let node = env2.registered.panels[0].render(view, { sessionId: "s" });
+    const moreBtn = uiButtons(node).find((button) => button.text === "更多授权方式");
+    assert.ok(moreBtn, "找不到更多授权方式");
+    await moreBtn.onPress();
+    await env2.harness.flush();
+    assert.equal(env2.events.some((e) => e[0] === "rpc" && e[2] === "forget"), false, "更多授权方式不得隐式退出登录");
+    assert.equal(env2.events.some((e) => e[0] === "rpc" && e[2] === "detect"), true);
+    assert.equal(env2.events.some((e) => e[0] === "rpc" && e[2] === "loginStart"), false);
+    node = env2.registered.panels[0].render(view, { sessionId: "s" });
+    let buttons = uiButtons(node);
+    let texts = buttons.map((b) => b.text).join("|");
+    assert.match(texts, /启动浏览器登录（推荐）/);
+    assert.match(texts, /粘贴 Cookie/);
+    // 已授权分支同样显示已授权文案（非破坏性）
+    assert.match(uiStrings(node).join("\n"), /已授权 · browser-session/);
+    // manual-paste 适配器 → 切到 Cookie 输入（已授权分支也渲染 Cookie 输入块）
+    buttons.find((b) => b.text === "粘贴 Cookie").onPress();
+    node = env2.registered.panels[0].render(view, { sessionId: "s" });
+    let field = null;
+    walkUi(node, (uiNode) => {
+      if (uiNode.__ui === "field") field = uiNode;
+    });
+    assert.ok(field, "已授权分支选择粘贴 Cookie 后应显示输入框");
+    // 再展开列表并点击 cdp 适配器 → startLogin(adapter)
+    await uiButtons(node).find((button) => button.text === "更多授权方式").onPress();
+    await env2.harness.flush();
+    node = env2.registered.panels[0].render(view, { sessionId: "s" });
+    buttons = uiButtons(node);
+    const cdpAdapter = buttons.find((b) => b.text.startsWith("启动浏览器登录"));
+    assert.ok(cdpAdapter, "找不到启动浏览器登录适配器");
+    cdpAdapter.onPress();
+    await env2.harness.flush();
+    assert.deepEqual(
+      env2.events.filter((e) => e[0] === "rpc" && e[2] === "loginStart").map((e) => e[3]),
+      [{ adapter: "cdp-own-profile" }],
+    );
+    assert.equal(env2.events.some((e) => e[0] === "rpc" && e[2] === "forget"), false);
+  } finally {
+    env2.restore();
+  }
+
+  // 已授权卡「更多授权方式」detect 失败：showAdapters 保持 true，authError 在已授权分支可见
+  const env3 = await setupGuiInit({
+    rpc: (_rpcId, method) => {
+      if (method === "status") return rpcOk(makePanel());
+      if (method === "detect") return rpcErr({ message: "detect boom" });
+      return rpcOk(defaultGuiOutput(method));
+    },
+  });
+  try {
+    let node = env3.registered.panels[0].render(view, { sessionId: "s" });
+    await uiButtons(node).find((button) => button.text === "更多授权方式").onPress();
+    await env3.harness.flush();
+    node = env3.registered.panels[0].render(view, { sessionId: "s" });
+    const text = uiStrings(node).join("\n");
+    assert.match(text, /无法检测浏览器：detect boom/);
+    assert.match(text, /未检测到可用浏览器，请使用粘贴 Cookie。/);
+    assert.equal(env3.events.some((e) => e[0] === "rpc" && e[2] === "forget"), false);
+    // 「退出登录」是唯一（显式）清凭证按钮：点击后才发 forget
+    const logoutBtn = uiButtons(node).find((button) => button.text === "退出登录");
+    assert.ok(logoutBtn, "找不到退出登录按钮");
+    logoutBtn.onPress();
+    await env3.harness.flush();
+    assert.equal(env3.events.filter((e) => e[0] === "rpc" && e[2] === "forget").length, 1);
+  } finally {
+    env3.restore();
+  }
+});
+
 guiTest("GUI init：dialog 关闭按钮调用 Dialog.Close 并强制刷新；onDismiss 也强制刷新", async () => {
   const env = await setupGuiInit();
   try {
@@ -3737,7 +4605,7 @@ guiTest("GUI 清单：gui/plugin.toml 通过 plugin.schema.json 校验且 versio
 
 guiTest("GUI 清单：package.json 指向 Psychoscript 插件，无旧 Vite/Electron 依赖与清单", () => {
   const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-  assert.equal(pkg.version, "0.3.9");
+  assert.equal(pkg.version, "0.4.0");
   assert.equal(pkg.exports["./gui-experimental"]?.default, "./gui/plugin.toml");
   assert.ok(pkg.files.includes("gui"));
   assert.ok(!pkg.files.includes("dist/gui-experimental.cjs"));

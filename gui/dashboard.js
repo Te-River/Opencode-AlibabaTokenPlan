@@ -7,6 +7,10 @@ const fmt = require("./format");
 const CYAN = ui.hex("#56B6C2");
 const WARNING = "status-warning";
 const DANGER = "status-danger";
+const BAR_WIDTH = 16;
+/** 进度条配色：未用=进度条填充（surface-inverse）、已用=轨道（surface-3）、周期=periodColor。 */
+const BAR_UNUSED = "surface-inverse";
+const BAR_USED = "surface-3";
 
 /** 共享样式对象冻结后由宿主解码一次（同 UiLayoutProps 约定）。 */
 const CARD = Object.freeze({
@@ -49,14 +53,20 @@ function recoveryFailed(auth) {
   return Boolean(recovery) && recovery.ok === false && recovery.attemptedAt !== null && recovery.attemptedAt !== undefined;
 }
 
-/** 字符进度条：`█` 未用亮色 / `▒` 周期消耗按周期色 / `░` 已用灰色。 */
+/**
+ * 满宽分段进度条：把 16 字符条的段长换算成百分比宽度的 ui.box（不依赖宿主布局宽度）。
+ * 未用 `█` → surface-inverse（进度条填充）、周期 `▒` → periodColor、已用 `░` → surface-3（轨道）。
+ */
 function barNode(bar, periodColor) {
-  const items = fmt.barSegments(bar).map((segment) => {
-    if (segment.kind === "unused") return { text: segment.text, color: "text-strong", mono: true };
-    if (segment.kind === "period") return { text: segment.text, color: periodColor || "text-strong", mono: true };
-    return { text: segment.text, color: "text-weaker", mono: true };
-  });
-  return ui.rich(items, { size: 13, noWrap: true });
+  const boxes = fmt
+    .barSegments(bar)
+    .filter((segment) => segment.text.length > 0)
+    .map((segment) => {
+      const fill =
+        segment.kind === "unused" ? BAR_UNUSED : segment.kind === "period" ? periodColor || BAR_UNUSED : BAR_USED;
+      return ui.box({ w: `${((segment.text.length / BAR_WIDTH) * 100).toFixed(3)}%`, h: 8, fill });
+    });
+  return ui.row({ w: "full", h: 8, radius: 4, clip: 4, gap: 0, minW: 0 }, boxes);
 }
 
 function emptyCard(title, message) {
@@ -200,7 +210,7 @@ function usageCards(store) {
       label: "月额度",
       value: fmt.percent(fmt.remainingOf(w.usedPercent)),
       ...(monthColor ? { valueColor: monthColor } : {}),
-      bar: { bar: fmt.usageBar(w.usedPercent, 16) },
+      bar: { bar: fmt.usageBar(w.usedPercent, BAR_WIDTH) },
       infoRows: [
         { left: monthReset || undefined, right: creditsValue },
         { left: monthTotal ? `合计 ${monthTotal}` : undefined },
@@ -211,7 +221,7 @@ function usageCards(store) {
       value: weekdayMissing ? "数据采集中" : fmt.consumedPercent(weekday),
       ...(weekdayMissing ? {} : { valueColor: WARNING }),
       mutedValue: weekdayMissing,
-      bar: { bar: fmt.segmentedBar(w.usedPercent, weekday, 16), periodColor: WARNING },
+      bar: { bar: fmt.segmentedBar(w.usedPercent, weekday, BAR_WIDTH), periodColor: WARNING },
       infoRows: [
         { left: weekTokens ? `合计 ${weekTokens}` : undefined, right: weekConsumed || undefined, rightColor: WARNING },
       ],
@@ -221,7 +231,7 @@ function usageCards(store) {
       value: fiveHourMissing ? "数据采集中" : fmt.consumedPercent(fiveHour),
       ...(fiveHourMissing ? {} : { valueColor: CYAN }),
       mutedValue: fiveHourMissing,
-      bar: { bar: fmt.segmentedBar(w.usedPercent, fiveHour, 16), periodColor: CYAN },
+      bar: { bar: fmt.segmentedBar(w.usedPercent, fiveHour, BAR_WIDTH), periodColor: CYAN },
       infoRows: [
         { left: fiveHourTokens ? `合计 ${fiveHourTokens}` : undefined, right: fiveHourConsumed || undefined, rightColor: CYAN },
       ],
@@ -349,6 +359,66 @@ function readCookieAndSubmit(store, editor) {
   void store.submitCookie(value);
 }
 
+/** 适配器列表块（未授权与已授权分支共用）：manual-paste 切到 Cookie 输入，其余直接 startLogin。 */
+function adapterListBlock(store, state, busy) {
+  const adapters = (state.detection && state.detection.adapters) || [];
+  const preferred = state.detection && state.detection.preferred;
+  const children = [ui.text("选择授权方式：", MUTED)];
+  if (adapters.length > 0) {
+    children.push(
+      ui.row(
+        { gap: 6, wrap: true, align: "center" },
+        adapters.map((adapter) =>
+          ui.button({
+            text: `${ADAPTER_LABEL[adapter] || adapter}${preferred === adapter ? "（推荐）" : ""}`,
+            variant: "outline",
+            size: "small",
+            disabled: busy,
+            onPress: () => {
+              if (adapter === "manual-paste") {
+                store.setView({ showAdapters: false, showCookie: true });
+              } else {
+                store.setView({ showAdapters: false });
+                void store.startLogin(adapter);
+              }
+            },
+          }),
+        ),
+      ),
+    );
+  } else {
+    children.push(ui.text("未检测到可用浏览器，请使用粘贴 Cookie。", MUTED));
+  }
+  return ui.col({ gap: 6, mt: 4 }, children);
+}
+
+/** 粘贴 Cookie 输入块（两个分支共用；showCookie 为 true 时渲染）。 */
+function cookieBlock(store, editor, busy) {
+  return ui.col({ gap: 6, mt: 4 }, [
+    ui.field({
+      key: "cookie-field",
+      editor,
+      placeholder: "粘贴控制台 Cookie（不回显）",
+      secure: true,
+      disabled: busy,
+      onSubmit: () => { readCookieAndSubmit(store, editor); },
+    }),
+    ui.row({ gap: 6 }, [
+      ui.button({
+        text: "提交 Cookie",
+        variant: "outline",
+        size: "small",
+        disabled: busy,
+        onPress: () => { readCookieAndSubmit(store, editor); },
+      }),
+    ]),
+  ]);
+}
+
+function authErrorBlock(state) {
+  return state.authError ? ui.text(state.authError, { size: 12, color: DANGER, mt: 4 }) : null;
+}
+
 function authorizationPanel(store, editor, heading) {
   const state = store.state;
   const auth = state.data && state.data.auth;
@@ -386,11 +456,17 @@ function authorizationPanel(store, editor, heading) {
           variant: "primary",
           size: "small",
           disabled: busy,
+          onPress: () => { void store.reauthorize(); },
+        }),
+        ui.button({
+          text: "更多授权方式",
+          variant: "ghost",
+          size: "small",
+          disabled: busy,
           onPress: async () => {
-            store.setView({ showAdapters: false, showCookie: false });
-            await store.forget();
+            // 非破坏性：不清凭证，只探测并展开适配器列表（换方式成功才覆盖新凭证）。
+            store.setView({ showAdapters: true, showCookie: false, authError: null });
             await store.detect();
-            store.setView({ showAdapters: true });
           },
         }),
         ui.button({
@@ -402,6 +478,9 @@ function authorizationPanel(store, editor, heading) {
         }),
       ]),
     );
+    if (state.showAdapters) cardChildren.push(adapterListBlock(store, state, busy));
+    if (state.showCookie) cardChildren.push(cookieBlock(store, editor, busy));
+    if (state.authError) cardChildren.push(authErrorBlock(state));
     children.push(ui.col(CARD, cardChildren));
   } else {
     const cardChildren = [
@@ -416,8 +495,15 @@ function authorizationPanel(store, editor, heading) {
           variant: "primary",
           size: "small",
           disabled: busy,
+          onPress: () => { void store.quickAuth(); },
+        }),
+        ui.button({
+          text: "更多授权方式",
+          variant: "ghost",
+          size: "small",
+          disabled: busy,
           onPress: () => {
-            store.setView({ showAdapters: true, showCookie: false });
+            store.setView({ showAdapters: true, showCookie: false, authError: null });
             void store.detect();
           },
         }),
@@ -430,65 +516,9 @@ function authorizationPanel(store, editor, heading) {
       ]),
     );
 
-    if (state.showAdapters) {
-      const adapters = (state.detection && state.detection.adapters) || [];
-      const preferred = state.detection && state.detection.preferred;
-      const adapterChildren = [ui.text("选择授权方式：", MUTED)];
-      if (adapters.length > 0) {
-        adapterChildren.push(
-          ui.row(
-            { gap: 6, wrap: true, align: "center" },
-            adapters.map((adapter) =>
-              ui.button({
-                text: `${ADAPTER_LABEL[adapter] || adapter}${preferred === adapter ? "（推荐）" : ""}`,
-                variant: "outline",
-                size: "small",
-                disabled: busy,
-                onPress: () => {
-                  if (adapter === "manual-paste") {
-                    store.setView({ showAdapters: false, showCookie: true });
-                  } else {
-                    store.setView({ showAdapters: false });
-                    void store.startLogin(adapter);
-                  }
-                },
-              }),
-            ),
-          ),
-        );
-      } else {
-        adapterChildren.push(ui.text("未检测到可用浏览器，请使用粘贴 Cookie。", MUTED));
-      }
-      cardChildren.push(ui.col({ gap: 6, mt: 4 }, adapterChildren));
-    }
-
-    if (state.showCookie) {
-      cardChildren.push(
-        ui.col({ gap: 6, mt: 4 }, [
-          ui.field({
-            key: "cookie-field",
-            editor,
-            placeholder: "粘贴控制台 Cookie（不回显）",
-            secure: true,
-            disabled: busy,
-            onSubmit: () => { readCookieAndSubmit(store, editor); },
-          }),
-          ui.row({ gap: 6 }, [
-            ui.button({
-              text: "提交 Cookie",
-              variant: "outline",
-              size: "small",
-              disabled: busy,
-              onPress: () => { readCookieAndSubmit(store, editor); },
-            }),
-          ]),
-        ]),
-      );
-    }
-
-    if (state.authError) {
-      cardChildren.push(ui.text(state.authError, { size: 12, color: DANGER, mt: 4 }));
-    }
+    if (state.showAdapters) cardChildren.push(adapterListBlock(store, state, busy));
+    if (state.showCookie) cardChildren.push(cookieBlock(store, editor, busy));
+    if (state.authError) cardChildren.push(authErrorBlock(state));
     children.push(ui.col(CARD, cardChildren));
   }
 

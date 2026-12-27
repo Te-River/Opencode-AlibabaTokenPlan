@@ -841,7 +841,7 @@ function resolveDefaultBrowser() {
 }
 
 // src/core/quota/browsers.ts
-var CDP_READY_MS = 6e3;
+var CDP_READY_MS = 12e3;
 var POLL_MS = 300;
 function firstExisting(paths) {
   for (const p of paths) {
@@ -1174,29 +1174,41 @@ async function cdpReady(port) {
     return false;
   }
 }
-async function launchChromium(browser, signal) {
+async function launchChromium(browser, signal, deps = {}) {
+  const spawnFn = deps.spawn ?? spawn;
+  const isReady = deps.cdpReady ?? cdpReady;
+  const portOf = deps.freePort ?? freePort;
+  const sleep = deps.sleep ?? sleepOrAbort;
+  const close = deps.close ?? closeChromium;
+  const now = deps.now ?? Date.now;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const port = await freePort();
+    const port = await portOf();
     const profile = ownProfileDir(browser.id);
-    const child = spawn(
+    const child = spawnFn(
       browser.exe,
       [`--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", PAGE_URL],
       { detached: false, stdio: "ignore", windowsHide: false }
     );
     const handle = { browserId: browser.id, pid: child.pid ?? -1, port, child };
-    const deadline = Date.now() + CDP_READY_MS;
-    while (Date.now() < deadline) {
-      if (child.exitCode !== null) break;
-      if (await cdpReady(port)) return handle;
+    const deadline = now() + CDP_READY_MS;
+    let exitedEarly = false;
+    while (now() < deadline) {
+      if (child.exitCode !== null) {
+        exitedEarly = true;
+        break;
+      }
+      if (await isReady(port)) return handle;
       try {
-        await sleepOrAbort(POLL_MS, signal);
+        await sleep(POLL_MS, signal);
       } catch {
-        await closeChromium(handle);
+        await close(handle);
         throw new Error("aborted");
       }
     }
-    await closeChromium(handle);
+    const earlyExit = exitedEarly || child.exitCode !== null || child.signalCode !== null;
+    await close(handle);
     if (signal.aborted) throw new Error("aborted");
+    if (earlyExit) throw new Error("cdp-profile-busy");
   }
   throw new Error("cdp-launch-failed");
 }
@@ -1297,6 +1309,18 @@ async function createPageTarget(port, signal) {
   }
   return targetId ? { webSocketDebuggerUrl: `ws://127.0.0.1:${port}/devtools/page/${targetId}` } : null;
 }
+async function primeChromiumPage(port, signal) {
+  try {
+    const target = await pageTarget(port) ?? await createPageTarget(port, signal);
+    const wsUrl = typeof target?.webSocketDebuggerUrl === "string" ? target.webSocketDebuggerUrl : "";
+    if (!wsUrl) return;
+    await cdpCaller(wsUrl, signal, async (call) => {
+      await call("Page.enable");
+      await call("Page.navigate", { url: PAGE_URL });
+    });
+  } catch {
+  }
+}
 async function readChromiumCookies(port, signal) {
   const target = await pageTarget(port) ?? await createPageTarget(port, signal);
   const wsUrl = typeof target?.webSocketDebuggerUrl === "string" ? target.webSocketDebuggerUrl : "";
@@ -1392,14 +1416,16 @@ async function readFirefoxCookies(browser) {
 // src/core/quota/credentials.ts
 var TARGET_WINDOW_MS = 18e4;
 var HTTP_TIMEOUT_MS = 3e4;
+var PROBE_TIMEOUT_MS = 8e3;
 var COOKIE_POLL_MS = 2e3;
 var cred = null;
 var state = "none";
 var storage = "none";
-var RECOVERY_COOLDOWN_MS = 6 * 60 * 60 * 1e3;
-var RECOVERY_TIMEOUT_MS = 2e4;
+var RECOVERY_COOLDOWN_MS = 30 * 60 * 1e3;
+var RECOVERY_TIMEOUT_MS = 6e4;
 var lastRecoveryAttempt = null;
 var lastRecoveryOk = null;
+var recoveryStateRoot = "";
 var fail = (kind, message) => ({ ok: false, kind, message: redact(message).slice(0, 120) });
 function credentialRoot() {
   return stateRoot();
@@ -1409,6 +1435,39 @@ function credentialFilePath() {
 }
 function legacyCredentialFilePath() {
   return path3.join(legacyStateRoot(), "credential.json");
+}
+function recoveryFilePath() {
+  return path3.join(credentialRoot(), "recovery.json");
+}
+function loadRecoveryState() {
+  const root = credentialRoot();
+  if (root !== recoveryStateRoot) {
+    recoveryStateRoot = root;
+    lastRecoveryAttempt = null;
+    lastRecoveryOk = null;
+  }
+  try {
+    const raw = JSON.parse(fs2.readFileSync(recoveryFilePath(), "utf8"));
+    if (typeof raw?.attemptedAt === "number" && Number.isFinite(raw.attemptedAt)) {
+      lastRecoveryAttempt = raw.attemptedAt;
+      lastRecoveryOk = raw.ok === true ? true : raw.ok === false ? false : null;
+    }
+  } catch {
+  }
+}
+function saveRecoveryState(attemptedAt, ok) {
+  lastRecoveryAttempt = attemptedAt;
+  lastRecoveryOk = ok;
+  const file = recoveryFilePath();
+  try {
+    if (attemptedAt === null && ok === null) {
+      fs2.rmSync(file, { force: true });
+      return;
+    }
+    fs2.mkdirSync(path3.dirname(file), { recursive: true });
+    fs2.writeFileSync(file, JSON.stringify({ attemptedAt, ok }));
+  } catch {
+  }
 }
 var PS_PROTECT = "Add-Type -AssemblyName System.Security; [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($env:ATP_SECRET),$null,'CurrentUser'))";
 var PS_UNPROTECT = "Add-Type -AssemblyName System.Security; [Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect([Convert]::FromBase64String($env:ATP_SECRET),$null,'CurrentUser'))";
@@ -1442,8 +1501,7 @@ function runPowerShell(script, secret) {
   });
 }
 async function persist() {
-  lastRecoveryAttempt = null;
-  lastRecoveryOk = null;
+  saveRecoveryState(null, null);
   if (!cred || process.platform !== "win32") {
     storage = "session";
     return storage;
@@ -1556,6 +1614,14 @@ async function probeWith(c, signal) {
     return { ok: false, kind: err.kind, message: err.message };
   }
 }
+async function probeTimed(c, signal) {
+  const linked = linkAbort(signal, PROBE_TIMEOUT_MS);
+  try {
+    return await probeWith(c, linked.signal);
+  } finally {
+    linked.done();
+  }
+}
 function invalidatePersisted() {
   storage = "none";
 }
@@ -1587,46 +1653,70 @@ async function probeCredential(deps = {}) {
   return state;
 }
 async function recoverExpired(deps) {
+  loadRecoveryState();
   const now = deps.now?.() ?? Date.now();
   if (lastRecoveryAttempt !== null && now - lastRecoveryAttempt < RECOVERY_COOLDOWN_MS) return state;
-  lastRecoveryAttempt = now;
+  saveRecoveryState(now, null);
   const recovered = await (deps.recovery ?? recoverFromBrowser)().catch(() => null);
   if (!recovered) {
-    lastRecoveryOk = false;
+    saveRecoveryState(now, false);
     return state;
   }
   cred = recovered;
   state = "authorized";
-  lastRecoveryOk = true;
   await persist();
   return state;
 }
-async function recoverFromBrowser() {
-  const signal = AbortSignal.timeout(RECOVERY_TIMEOUT_MS);
+async function recoverFromBrowser(deps = {}) {
+  const d = {
+    detect,
+    readFirefox: readFirefoxCookies,
+    probe: probeTimed,
+    launch: launchChromium,
+    prime: primeChromiumPage,
+    readChromium: readChromiumCookies,
+    userAgent: chromiumUserAgent,
+    sleep: sleepOrAbort,
+    close: closeChromium,
+    ...deps
+  };
+  const signal = AbortSignal.timeout(deps.timeoutMs ?? RECOVERY_TIMEOUT_MS);
   try {
-    const { browsers, adapters } = await detect(true);
+    const { browsers, adapters } = await d.detect(true);
     if (adapters.includes("firefox-sqlite")) {
       for (const browser of browsers.filter((b) => b.family === "firefox")) {
-        const jar = await readFirefoxCookies(browser);
+        const jar = await d.readFirefox(browser);
         if (!jar) continue;
         const c = { kind: "cookie", jar, source: "firefox" };
-        if ((await probeWith(c, signal)).ok) return c;
+        if ((await d.probe(c, signal)).ok) return c;
       }
     }
     if (adapters.includes("cdp-own-profile")) {
       for (const browser of browsers.filter((b) => b.family === "chromium")) {
         let handle = null;
         try {
-          handle = await launchChromium(browser, signal);
-          const jar = await readChromiumCookies(handle.port, signal);
-          if (!jar) continue;
-          const ua = await chromiumUserAgent(handle.port);
-          const c = { kind: "cookie", jar, source: "browser-session", ...ua ? { ua } : {} };
-          if ((await probeWith(c, signal)).ok) return c;
+          handle = await d.launch(browser, signal);
+          await d.prime(handle.port, signal);
+          let lastJar = "";
+          while (!signal.aborted) {
+            const jar = await d.readChromium(handle.port, signal);
+            if (jar && jar !== lastJar) {
+              lastJar = jar;
+              const ua = await d.userAgent(handle.port);
+              const c = { kind: "cookie", jar, source: "browser-session", ...ua ? { ua } : {} };
+              if ((await d.probe(c, signal)).ok) return c;
+            }
+            try {
+              await d.sleep(COOKIE_POLL_MS, signal);
+            } catch {
+              return null;
+            }
+          }
+          return null;
         } catch {
           if (signal.aborted) return null;
         } finally {
-          await closeChromium(handle);
+          await d.close(handle);
         }
       }
     }
@@ -1642,9 +1732,8 @@ async function forgetCredential() {
   cred = null;
   state = "none";
   storage = "none";
-  lastRecoveryAttempt = null;
-  lastRecoveryOk = null;
-  for (const file of [credentialFilePath(), legacyCredentialFilePath()]) {
+  saveRecoveryState(null, null);
+  for (const file of [credentialFilePath(), legacyCredentialFilePath(), recoveryFilePath()]) {
     try {
       fs2.rmSync(file, { force: true });
     } catch {
@@ -1663,16 +1752,27 @@ async function detectCredentialAdapters(resolveDefault) {
 }
 async function login(opts) {
   const { signal, onProgress: progress } = opts;
-  const detected = await detect(true);
+  const d = {
+    detect,
+    launch: launchChromium,
+    close: closeChromium,
+    readFirefox: readFirefoxCookies,
+    readBl: readBlToken,
+    probe: probeWith,
+    waitForLogin,
+    ...opts.deps ?? {}
+  };
+  const detected = await d.detect(true);
   const order = opts.adapters?.length ? opts.adapters.filter((a) => detected.adapters.includes(a)) : detected.adapters;
   const chromium = detected.browsers.filter((b) => b.family === "chromium");
   state = "awaiting-login";
+  let lastFailure = null;
   for (const adapter of order) {
     if (signal.aborted) return fail("none", "\u5DF2\u53D6\u6D88\u6388\u6743");
     if (adapter === "bl") {
-      const c = readBlToken();
+      const c = d.readBl();
       if (!c) continue;
-      const r = await probeWith(c, signal);
+      const r = await d.probe(c, signal);
       if (r.ok) {
         cred = c;
         state = "authorized";
@@ -1683,10 +1783,10 @@ async function login(opts) {
     if (adapter === "firefox-sqlite") {
       for (const b of detected.browsers.filter((x) => x.family === "firefox")) {
         progress({ phase: "verifying", secondsLeft: 0 });
-        const jar = await readFirefoxCookies(b);
+        const jar = await d.readFirefox(b);
         if (!jar) continue;
         const c = { kind: "cookie", jar, source: "firefox" };
-        if ((await probeWith(c, signal)).ok) {
+        if ((await d.probe(c, signal)).ok) {
           cred = c;
           state = "authorized";
           return { ok: true, storage: await persist() };
@@ -1696,31 +1796,35 @@ async function login(opts) {
     }
     if (adapter === "manual-paste") {
       state = "manual-needed";
-      return fail("browser-unavailable", "\u65E0\u6CD5\u81EA\u52A8\u8BFB\u53D6\u767B\u5F55\u6001 \xB7 \u8BF7\u5728 /tokenplan \u7C98\u8D34 Cookie");
+      return lastFailure ?? fail("browser-unavailable", "\u65E0\u6CD5\u81EA\u52A8\u8BFB\u53D6\u767B\u5F55\u6001 \xB7 \u8BF7\u5728 /tokenplan \u7C98\u8D34 Cookie");
     }
     for (const browser of chromium) {
       if (signal.aborted) return fail("none", "\u5DF2\u53D6\u6D88\u6388\u6743");
       progress({ phase: "launching", secondsLeft: Math.round(TARGET_WINDOW_MS / 1e3) });
       let handle = null;
       try {
-        handle = await launchChromium(browser, signal);
+        handle = await d.launch(browser, signal);
         progress({ phase: "waiting-login", secondsLeft: Math.round(TARGET_WINDOW_MS / 1e3) });
-        const result = await waitForLogin(handle, signal, progress);
+        const result = await d.waitForLogin(handle, signal, progress);
         if (result) {
           cred = result;
           state = "authorized";
           return { ok: true, storage: await persist() };
         }
-      } catch {
         if (signal.aborted) return fail("none", "\u5DF2\u53D6\u6D88\u6388\u6743");
+        lastFailure = fail("login-timeout", "\u767B\u5F55\u8D85\u65F6 \xB7 \u672A\u68C0\u6D4B\u5230\u767B\u5F55\u6210\u529F\uFF0C\u8BF7\u91CD\u8BD5");
+      } catch (err) {
+        if (signal.aborted) return fail("none", "\u5DF2\u53D6\u6D88\u6388\u6743");
+        const reason = err instanceof Error ? err.message : "";
+        lastFailure = reason === "cdp-profile-busy" ? fail("browser-unavailable", "Token Plan \u4E13\u7528\u6D4F\u89C8\u5668\u7A97\u53E3\u6B63\u5728\u8FD0\u884C \xB7 \u8BF7\u5148\u5173\u95ED\u5B83\u518D\u91CD\u8BD5") : fail("browser-unavailable", "\u4E13\u7528\u6D4F\u89C8\u5668\u542F\u52A8\u5931\u8D25 \xB7 \u8BF7\u786E\u8BA4 Edge/Chrome \u80FD\u6B63\u5E38\u6253\u5F00\u540E\u91CD\u8BD5");
       } finally {
         progress({ phase: "closing", secondsLeft: 0 });
-        await closeChromium(handle);
+        await d.close(handle);
       }
     }
   }
   state = "manual-needed";
-  return fail("browser-unavailable", "\u65E0\u6CD5\u81EA\u52A8\u8BFB\u53D6\u767B\u5F55\u6001 \xB7 \u8BF7\u5728 /tokenplan \u7C98\u8D34 Cookie");
+  return lastFailure ?? fail("browser-unavailable", "\u65E0\u6CD5\u81EA\u52A8\u8BFB\u53D6\u767B\u5F55\u6001 \xB7 \u8BF7\u5728 /tokenplan \u7C98\u8D34 Cookie");
 }
 async function waitForLogin(handle, signal, progress) {
   const deadline = Date.now() + TARGET_WINDOW_MS;
@@ -1739,7 +1843,7 @@ async function waitForLogin(handle, signal, progress) {
     progress({ phase: "verifying", secondsLeft: Math.ceil((deadline - Date.now()) / 1e3) });
     const ua = await chromiumUserAgent(handle.port);
     const c = { kind: "cookie", jar, source: "browser-session", ...ua ? { ua } : {} };
-    if ((await probeWith(c, signal)).ok) return c;
+    if ((await probeTimed(c, signal)).ok) return c;
   }
   return null;
 }
@@ -3065,7 +3169,7 @@ function TokenPlanPanel(props) {
     _$setProp3(_el$4, "flexDirection", "column");
     _$setProp3(_el$4, "paddingLeft", 2);
     _$setProp3(_el$4, "paddingRight", 2);
-    _$insert3(_el$5, () => mode() === "login" ? "Token Plan \u6388\u6743" : `Token Plan \u989D\u5EA6\u4E0E\u4F18\u60E0 \xB7 v${"0.3.9"}`);
+    _$insert3(_el$5, () => mode() === "login" ? "Token Plan \u6388\u6743" : `Token Plan \u989D\u5EA6\u4E0E\u4F18\u60E0 \xB7 v${"0.4.0"}`);
     _$insert3(_el$4, _$createComponent3(Show3, {
       get when() {
         return notice();

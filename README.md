@@ -17,14 +17,14 @@ TUI 在侧栏与页脚各有一行摘要；Desktop 2.6.0+ 提供侧栏 `Token Pl
 ```jsonc
 // ~/.config/opencode/opencode.jsonc —— Desktop（server + GUI）
 {
-  "plugins": ["@te-river/opencode-alibabatokenplan@0.3.9"]
+  "plugins": ["@te-river/opencode-alibabatokenplan@0.4.0"]
 }
 ```
 
 ```jsonc
 // ~/.config/opencode/cli.json —— TUI
 {
-  "plugins": ["@te-river/opencode-alibabatokenplan@0.3.9"]
+  "plugins": ["@te-river/opencode-alibabatokenplan@0.4.0"]
 }
 ```
 
@@ -32,10 +32,10 @@ TUI 在侧栏与页脚各有一行摘要；Desktop 2.6.0+ 提供侧栏 `Token Pl
 
 Desktop 验证：首次加载 GUI 时 Desktop 会请求批准 `server-write` capability（RPC 调用需要），允许后
 **Settings > Extensions** 里出现 **Token Plan**（显示版本与授权状态）→ 侧栏出现
-**Token Plan** 标签，或命令面板搜索「打开 Token Plan」→ 按「授权」→ 选中一个可用浏览器完成登录。
-命令面板「Token Plan 授权」或 `mod+shift+t` 会弹出授权 dialog。
+**Token Plan** 标签，或命令面板搜索「打开 Token Plan」→ 按「授权」直接拉起首选适配器的浏览器完成登录
+（要换 Firefox / 粘贴 Cookie 等点「更多授权方式」）。命令面板「Token Plan 授权」或 `mod+shift+t` 会弹出授权 dialog。
 
-TUI 验证：`/tokenplan` 标题显示 `Token Plan 额度与优惠 · v0.3.9`，侧栏出现额度条与模型折扣；
+TUI 验证：`/tokenplan` 标题显示 `Token Plan 额度与优惠 · v0.4.0`，侧栏出现额度条与模型折扣；
 首次运行侧栏显示 `额度 未授权 · …`，打开 `/tokenplan` → 按 `a` → 选中一个可用浏览器登录一次。
 
 ## 界面
@@ -47,7 +47,7 @@ TUI 验证：`/tokenplan` 标题显示 `Token Plan 额度与优惠 · v0.3.9`，
 | `prompt.footer.status` | 同款单行，渲染在输入框上方状态区（无数据时不渲染） |
 | `prompt.footer.status` | 同一行摘要，挂在输入框下方的状态栏（无数据时不渲染） |
 | `/tokenplan` | 同一个面板两段：**额度**（套餐状态 / 规格 / 剩余天数 / 到期 / 用量窗口百分比 / 加购积分 / Qwenwork credits）与**优惠窗口**（窗口时段 + 倒计时 + 模型现价原价 + 文本模型价格 + 公告 + 目录源日期） |
-| Desktop 侧栏 `Token Plan` 标签 | 套餐（状态 · 规格 / 剩余天数 / 到期）、月额度（剩余 % / 未用白实心 / 已用灰虚 / 百分比按用量黄绿红）、近 7 天、近 5 小时（周期段黄 / 青）、加购、Qwenwork、模型折扣（官方顺序、窗口倒计时、现价 / 原价、来源链接），60 秒刷新；数据源时间为北京时间 HH:MM:SS |
+| Desktop 侧栏 `Token Plan` 标签 | 套餐（状态 · 规格 / 剩余天数 / 到期）、月额度（剩余 % / 满宽进度条：未用亮色、已用轨道灰 / 百分比按用量黄绿红）、近 7 天、近 5 小时（满宽叠加条，周期段黄 / 青）、加购、Qwenwork、模型折扣（官方顺序、窗口倒计时、现价 / 原价、来源链接），60 秒刷新；数据源时间为北京时间 HH:MM:SS |
 | Desktop 命令面板「打开 Token Plan」 | 有会话时打开侧栏标签；无会话时落到 Settings > Extensions > Token Plan |
 | Desktop Settings > Extensions > Token Plan | 版本、授权状态、授权 / 重新授权 / 取消、粘贴 Cookie、退出登录 |
 
@@ -83,19 +83,23 @@ Cookie 串（单行，至少两个 `name=value` 对）粘进对话框，校验�
   以便 Desktop 按单路径段路由；方法见 `src/shared/rpc.ts`），不接触 Cookie / 凭证 / 浏览器路径；网络与凭证操作都在 server 进程完成。
 - 注册：侧栏 `Token Plan` 面板（宽 340）、Settings 页面 `tokenplan`、命令面板「打开 Token Plan」与
   「Token Plan 授权」（`mod+shift+t`，弹出授权 dialog）。
-- 刷新：首帧立即拉一次 `status`，之后每 60 秒强制刷新；授权期间每 1 秒轮询 `loginState`，可随时取消。
-- 授权：列出 `detect()` 实测到的适配器（启动浏览器登录 / Firefox 会话 / 粘贴 Cookie）；
+- 刷新：首帧立即拉一次 `status`，之后每 60 秒强制刷新；插件刚加载时的 RPC 400/404 会短退避重试（0.5s/1.5s）不误报「未连接」；
+  授权期间每 1 秒轮询 `loginState`（容忍瞬时失败，连续 3 次才停；400/404 不计），可随时取消。
+- 授权：点「授权」（或「重新授权」）先 `detect()`，首选适配器非 `manual-paste` 就直接拉起浏览器登录；「更多授权方式」展开完整
+  适配器列表（启动浏览器登录 / Firefox 会话 / 粘贴 Cookie）。失败原因透传：专用浏览器窗口被占用、浏览器启动失败、登录超时各有文案；
   成功后显示凭证存放方式（DPAPI 加密保存 / 仅本次会话）。
-- 失败可见：server 不可达时页面显示「Server 未连接」与重试按钮，授权失败逐条显示原因，不静默。
+- 会话过期自愈：检测到 401 后用专用浏览器恢复——CDP 就绪后导航控制台页并每 2s 轮询 Cookie（单次探针 ≤8s，总超时 60s）；
+  失败冷却 30 分钟并落盘 `recovery.json`（跨重启生效），GUI 显示「自动恢复失败 · 请重新授权」。
+- 失败可见：server 不可达时页面显示「Server 未连接」与重试按钮，授权失败逐条显示原因，不静默。TUI 授权流程未变。
 
-## 从 0.2.x 升级到 0.3.0 / 0.3.9
+## 从 0.2.x 升级到 0.3.0 / 0.4.0
 
 0.3.0 为 Desktop GUI 重新拆出入口：`.` 是 server（`dist/server.js`），`./tui` 是 TUI，
 `./gui-experimental` 是 GUI。**TUI 用户无需改动** `cli.json`；要用 Desktop，把同一个包加进
 `opencode.jsonc` 的 `plugins[]` 并完全重启 Desktop。
 
-0.3.9 起 `./gui-experimental` 改为指向 `gui/plugin.toml`（OpenCode 2.6.0 Psychoscript 格式），
-旧的 `dist/gui-experimental.cjs` 预构建产物已移除；请把 Desktop 升到 2.6.0+ 并安装 0.3.9+。
+0.4.0 起 `./gui-experimental` 改为指向 `gui/plugin.toml`（OpenCode 2.6.0 Psychoscript 格式），
+旧的 `dist/gui-experimental.cjs` 预构建产物已移除；请把 Desktop 升到 2.6.0+ 并安装 0.4.0+。
 
 ## 从 0.1.x 迁移
 
@@ -143,7 +147,7 @@ Cookie 串（单行，至少两个 `name=value` 对）粘进对话框，校验�
 npm install
 npm run build      # esbuild: dist/tui.js + dist/server.js + dist/core.mjs，并校验 gui/plugin.toml + gui/init.js
 npm run typecheck  # tsc --noEmit
-npm test           # core 单测 + GUI 逻辑测试（157 条）
+npm test           # core 单测 + GUI 逻辑测试（171 条）
 npm run smoke      # TUI 加载形状 + gui 加载/注册/首帧渲染
 ```
 

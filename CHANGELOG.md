@@ -3,6 +3,19 @@
 All notable changes to this project will be documented in this file.
 格式参照 https://keepachangelog.com/zh-CN/1.1.0/
 
+## [0.4.0] - 2026-12-27
+
+### Fixed
+- Desktop 面板进度条改为满宽分段条（`ui.row({ w:"full", h:8 })` + 百分比宽度的 `ui.box`，未用 `surface-inverse` / 已用 `surface-3` / 周期段黄、青）；修复 16 字符 `ui.rich` 条只占卡片一小截的问题，`format.js` 16 字符规则与 TUI 不变
+- 授权失败原因不再被吞：自有 profile 被占用（子进程提前退出）→「Token Plan 专用浏览器窗口正在运行 · 请先关闭它再重试」；启动失败 →「专用浏览器启动失败 · 请确认 Edge/Chrome 能正常打开后重试」；180s 未完成登录 → `login-timeout`「登录超时 · 未检测到登录成功，请重试」；多适配器保留最后原因
+- 启动竞态与轮询容错：GUI `status` 遇 400/404（插件刚加载）短退避重试 0.5s/1.5s，耗尽才报「Server 未连接」；`loginState` 轮询容忍 400/404 与瞬时错误（连续 3 次才停并报错），不再误杀进行中的登录
+- 会话过期自愈：CDP 就绪后主动导航控制台页（`Page.enable` + `Page.navigate`）并每 2s 轮询 Cookie（jar 变化才探针，单探针 ≤8s，总超时 20s→60s）；`CDP_READY_MS` 6s→12s
+- 自愈冷却 30 分钟（原 6 小时仅内存）并落盘 `recovery.json`（`{attemptedAt, ok}`，跨插件重载/重启生效，成功/退出登录清理）
+
+### Changed
+- Desktop 授权改为「一键授权」：「授权」/「重新授权」先 `detect()`，首选适配器非 `manual-paste` 就直接拉起浏览器登录，否则展开适配器列表；新增「更多授权方式」次级入口（已授权卡也非破坏性展开列表，不清凭证），`粘贴 Cookie` 不变；dialog 复用同一面板
+- 版本 0.4.0（`package.json` / `package-lock.json` / `gui/plugin.toml`）；测试 171 条；TUI 授权与展示未改动
+
 ## [0.3.9] - 2026-12-18
 
 ### Added

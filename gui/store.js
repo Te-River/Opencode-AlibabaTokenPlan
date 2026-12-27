@@ -10,6 +10,10 @@ const STATUS_INTERVAL_S = 60;
 const LOGIN_POLL_S = 1;
 /** 兜底：server 自己会在 180s 左右结束登录，这里超过 5 分钟一律停轮询并报错。 */
 const LOGIN_MAX_MS = 5 * 60_000;
+/** loginState 轮询容忍的连续瞬时失败次数（第 3 次才停轮询并报错）；400/404 未就绪不计入。 */
+const LOGIN_POLL_MAX_FAILURES = 3;
+/** 插件刚加载时 status 的 400/404 竞态：短退避重试（秒），重试耗尽才显示错误。 */
+const STATUS_RETRY_DELAYS_S = [0.5, 1.5];
 const DISCONNECTED_TEXT = "Server 未连接，稍后重试";
 
 /** RPC / 异常 → 一行可读文案（字符串 / { message } / 兜底连接错误）。 */
@@ -28,6 +32,19 @@ function responseErrorMessage(res) {
     if (typeof message === "string" && message.length > 0) return message;
   }
   return undefined;
+}
+
+/** 带 HTTP 状态的 RPC 错误（用于区分 400/404 未就绪与真实失败）。 */
+function rpcFailure(message, status) {
+  const error = new Error(message);
+  error.status = status;
+  return error;
+}
+
+/** 插件尚未加载完成的 RPC 路由竞态：Desktop 在插件加载前会回 400/404。 */
+function isRpcNotReady(err) {
+  const status = err && typeof err === "object" ? err.status : 0;
+  return status === 400 || status === 404;
 }
 
 function createStore(ctx) {
@@ -59,6 +76,7 @@ function createStore(ctx) {
   let loginLoopHandle = null;
   let loginGeneration = 0;
   let loginStartedAt = 0;
+  let loginPollFailures = 0;
 
   function bump() {
     if (!disposed) revision.Fire();
@@ -80,10 +98,11 @@ function createStore(ctx) {
       res = await Server.RpcAsync(RPC_ID, method, input);
     } catch {
       // RpcAsync 自身 reject = 传输/连接层失败，统一文案。
-      throw new Error(DISCONNECTED_TEXT);
+      throw rpcFailure(DISCONNECTED_TEXT, 0);
     }
     if (!res || res.ok !== true) {
-      throw new Error(responseErrorMessage(res) || DISCONNECTED_TEXT);
+      const status = res && typeof res.status === "number" ? res.status : 0;
+      throw rpcFailure(responseErrorMessage(res) || DISCONNECTED_TEXT, status);
     }
     const body = res.json;
     if (body && typeof body === "object" && Object.prototype.hasOwnProperty.call(body, "output")) return body.output;
@@ -95,7 +114,22 @@ function createStore(ctx) {
     refreshInFlight = true;
     set({ refreshing: true });
     try {
-      const next = await rpc("status", { force });
+      let next;
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          next = await rpc("status", { force });
+          break;
+        } catch (err) {
+          if (disposed) return;
+          // 插件加载竞态（400/404）：短退避重试 2 次，重试期间不显示错误。
+          if (isRpcNotReady(err) && attempt < STATUS_RETRY_DELAYS_S.length) {
+            await task.wait(STATUS_RETRY_DELAYS_S[attempt]);
+            if (disposed) return;
+            continue;
+          }
+          throw err;
+        }
+      }
       if (disposed) return;
       set({ data: next, error: null, refreshing: false });
     } catch (err) {
@@ -139,10 +173,16 @@ function createStore(ctx) {
       loginState = await rpc("loginState", {});
     } catch (err) {
       if (disposed || generation !== loginGeneration) return false;
-      set({ busy: false, login: null, authError: `授权状态查询失败：${errorText(err)}` });
-      return false;
+      if (isRpcNotReady(err)) return true; // 插件刚加载的 400/404 未就绪：不打断轮询
+      loginPollFailures += 1;
+      if (loginPollFailures >= LOGIN_POLL_MAX_FAILURES) {
+        set({ busy: false, login: null, authError: `授权状态查询失败：${errorText(err)}` });
+        return false;
+      }
+      return true; // 瞬时失败容忍，1s 后继续轮询
     }
     if (disposed || generation !== loginGeneration) return false;
+    loginPollFailures = 0;
     set({ login: loginState });
     if (!loginState || !loginState.done) return true;
     if (loginState.ok) {
@@ -175,6 +215,7 @@ function createStore(ctx) {
     const generation = ++loginGeneration;
     stopLoginPoll();
     loginStartedAt = Date.now();
+    loginPollFailures = 0;
     set({ busy: true, authError: null, login: { active: true, done: false, phase: "launching" } });
     let started;
     try {
@@ -254,6 +295,34 @@ function createStore(ctx) {
     set(patch);
   }
 
+  /** detect 后：首选存在且不是 manual-paste → 直接拉起该适配器；否则展开旧适配器列表。 */
+  async function authorizePreferred() {
+    await detect();
+    if (disposed || state.busy) return;
+    const preferred = state.detection && state.detection.preferred;
+    if (!state.authError && preferred && preferred !== "manual-paste") {
+      await startLogin(preferred);
+      return;
+    }
+    set({ showAdapters: true });
+  }
+
+  /** 一键授权：清视图状态 → detect → 按首选自动 startLogin；无可自动使用的首选或 detect 失败则展开适配器列表。 */
+  async function quickAuth() {
+    if (disposed || state.busy) return;
+    set({ showAdapters: false, showCookie: false, authError: null });
+    await authorizePreferred();
+  }
+
+  /** 重新授权：先 forget（清旧凭证与自有 profile）→ 再走一键授权；forget 失败保留错误不继续。 */
+  async function reauthorize() {
+    if (disposed || state.busy) return;
+    set({ showAdapters: false, showCookie: false, authError: null });
+    await forget();
+    if (disposed || state.authError) return;
+    await authorizePreferred();
+  }
+
   function dispose() {
     if (disposed) return;
     disposed = true;
@@ -284,6 +353,8 @@ function createStore(ctx) {
     cancelLogin,
     submitCookie,
     forget,
+    quickAuth,
+    reauthorize,
     setView,
     dispose,
   };

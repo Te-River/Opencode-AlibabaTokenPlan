@@ -28,7 +28,7 @@ npm run build   # 删除 dist → Babel(solid JSX @opentui) → esbuild(tui/serv
 ```powershell
 npm run typecheck              # tsc --noEmit
 npm run build                  # 必须先 build：test 读 dist/core.mjs
-node scripts/test.mjs          # 157 条，自定义 runner + node:test assert，零网络/零宿主
+node scripts/test.mjs          # 171 条，自定义 runner + node:test assert，零网络/零宿主
 node scripts/smoke.mjs         # TUI 加载形状 + gui/plugin.toml 字段 + gui/init.js stub 加载/注册/首帧渲染
 npm run publish:check          # build + test + smoke + npm pack --dry-run
 ```
@@ -66,12 +66,16 @@ npm run publish:check          # build + test + smoke + npm pack --dry-run
 - 渲染回调同步：`render(view, props) => UiNode`；自己的状态用 `ctx.CreateSignal()`（改值后 `.Fire()`，把 `.Version()` 放进 `view.Memo(key, version, build)` 的 version）；颜色用语义 token（`text-weak`、`status-warning`、`surface-1`…），必要时 `ui.hex("#RRGGBB")`。
 - 没有 Node 定时器：轮询用全局 `task`（`task.spawn` + `task.wait`），随 `ctx.Disposing` 取消；被 `Add*` 注册的贡献在插件卸载时自动撤回。
 - RPC 输出 schema 必须是宽容的 `{ type: "object" }`（宿主 `nE` 校验，过严会报 `rpc.invalid_output`）；输入保持严格。
+- 进度条：`dashboard.js` 的 `barNode` 用 `fmt.barSegments` 的字符段长换算满宽 `ui.row({ w:"full", h:8, radius:4, clip:4, gap:0 })` + `ui.box({ w:"<pct>%", fill })`（未用 `surface-inverse` / 已用 `surface-3` / 周期 `status-warning` 或 `ui.hex("#56B6C2")`）；不要用 `ui.rich` 字符条，也不要用 `ui.progressBar`（1.22-only，本插件 contract 1.20）。
+- 授权：`store.quickAuth()` / `reauthorize()` 先 `detect()`，`preferred` 非 `manual-paste` 就直接 `startLogin(preferred)`，否则展开适配器列表；「更多授权方式」保留旧列表入口（已授权卡非破坏性展开，**不得调 `forget()`**，只有「退出登录」/`reauthorize()` 清凭证）；`detect` 失败也展开列表让用户看到 `authError`。
+- 容错：GUI `refresh` 对 `status` 的 400/404（插件加载竞态）退避重试 0.5s/1.5s；`loginState` 轮询容忍 400/404 与连续 2 次瞬时错误（第 3 次才停）。
+- 授权/自愈：`launchChromium` 子进程提前退出 = profile 被专用浏览器窗口占用 → 抛 `cdp-profile-busy`；`login()` 透传「窗口正在运行 / 启动失败 / 登录超时(login-timeout)」文案；`recoverFromBrowser` 导航控制台页 + 2s 轮询（单探针 ≤8s、总超时 60s），失败冷却 30 分钟落盘 `recovery.json`（`forgetCredential` 清）。
 - 本地调试 GUI：改 `gui/*.js` 后重启 Desktop（或整包热重载）；`node scripts/smoke.mjs` 覆盖 GUI 加载/注册/首帧渲染。
 
 ## 凭证与状态（禁止误删）
 
 - 状态根：`%LOCALAPPDATA%\alibabatokenplan\`（Linux/macOS `~/.config/alibabatokenplan/`）：
-  - `credential.json`（DPAPI 密文）、`usage-history.json`（8 天本地采样）、`browsers/<id>/profile`（插件自有登录态）
+  - `credential.json`（DPAPI 密文）、`usage-history.json`（8 天本地采样）、`recovery.json`（自愈节流元数据 `{attemptedAt, ok}`，不含凭证）、`browsers/<id>/profile`（插件自有登录态）
 - 凭证只允许存在于 `src/core/quota/credentials.ts`；不得进入日志、toast、缓存、RPC DTO、错误串。
 - 不要删除/清空该目录，否则用户需要重新授权；测试不得读写真实目录。
 
@@ -81,7 +85,7 @@ npm run publish:check          # build + test + smoke + npm pack --dry-run
 - `src/server/**`：server 插件 + 7 个 RPC handler + 30s 缓存/聚合。
 - `src/shared/rpc.ts`：server↔GUI 唯一契约（方法/入参/出参/events）。
 - `src/tui/**`：TUI 表面（侧栏/页脚/`/tokenplan`）。
-- `gui/**`：Desktop 表面（Psychoscript：Panel/Command/SettingsPage/Dialog）；面板含套餐卡（套餐/剩余/到期/加购/Qwenwork）、月额度/近 7 天/近 5 小时三卡、模型折扣（官方顺序、窗口倒计时、现价/原价、来源链接）与授权；数据源时间与窗口倒计时固定北京时间 UTC+8（不依赖宿主时区）。格式与 TUI 独立实现但字符规则一致（`█` 未用 / `▒` 周期 / `░` 已用，`Token` 全称，一位小数，周期负号）。
+- `gui/**`：Desktop 表面（Psychoscript：Panel/Command/SettingsPage/Dialog）；面板含套餐卡（套餐/剩余/到期/加购/Qwenwork）、月额度/近 7 天/近 5 小时三卡（满宽分段进度条）、模型折扣（官方顺序、窗口倒计时、现价/原价、来源链接）与授权（一键授权 + 更多授权方式）；数据源时间与窗口倒计时固定北京时间 UTC+8（不依赖宿主时区）。`format.js` 与 TUI 独立实现但保持相同 16 字符规则（`█` 未用 / `▒` 周期 / `░` 已用，`Token` 全称，一位小数，周期负号），字符段长用于换算进度条百分比。
 
 ## 文档
 
