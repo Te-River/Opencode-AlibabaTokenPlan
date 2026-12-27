@@ -13,7 +13,7 @@
 ### 1. 安装指定版本
 
 ```powershell
-opencode plugin add "@te-river/opencode-alibabatokenplan@0.4.1"
+opencode plugin add "@te-river/opencode-alibabatokenplan@0.4.2"
 ```
 
 > 如果提示 404 / tarball Not found，是 npm registry 还在同步，等 2–5 分钟重试。
@@ -31,20 +31,20 @@ Desktop 与 TUI 读不同的配置文件，两个都写可以共存：
 ```jsonc
 // ~/.config/opencode/opencode.jsonc —— Desktop（server + GUI）
 {
-  "plugins": ["@te-river/opencode-alibabatokenplan@0.4.1"]
+  "plugins": ["@te-river/opencode-alibabatokenplan@0.4.2"]
 }
 ```
 
 ```jsonc
 // ~/.config/opencode/cli.json —— TUI
 {
-  "plugins": ["@te-river/opencode-alibabatokenplan@0.4.1"]
+  "plugins": ["@te-river/opencode-alibabatokenplan@0.4.2"]
 }
 ```
 
 `tui.json` 的 `plugin[]` 保持为空即可（V2 不以它作为插件注册点）。
 
-> 0.4.1 起 Desktop GUI 是 OpenCode 2.6.0 的 Psychoscript 插件（`gui/plugin.toml` + `gui/init.js`，
+> 0.4.2 起 Desktop GUI 是 OpenCode 2.6.0 的 Psychoscript 插件（`gui/plugin.toml` + `gui/init.js`，
 > 零构建），旧的 `dist/gui-experimental.cjs` 预构建产物已移除；Desktop 需 2.6.0+。
 
 > 0.2.x 及更早版本是 TUI-only，文档曾要求「不要写进 opencode.jsonc」。0.3.0 的根导出是真正的
@@ -57,14 +57,14 @@ Desktop：
 1. 完全退出 Desktop（不是只关窗口）后重新打开；
 2. 首次加载 GUI 时 Desktop 会请求批准 `server-write` capability（`gui/plugin.toml` 声明，RPC 需要），选择允许；
 3. **Settings > Extensions** 里应出现 **Token Plan**（版本、授权状态、退出登录）；
-4. 侧栏出现 **Token Plan** 标签，或命令面板搜索「打开 Token Plan」；命令面板「Token Plan 授权」或 `mod+shift+t` 弹出授权 dialog；
+4. 侧栏出现 **Token Plan** 标签，或命令面板搜索「打开 Token Plan」；命令面板「Token Plan 授权」或 `mod+shift+t` 弹出授权 dialog；用量条为满宽连续百分比，所有非 0 段（未用/周期/已用）至少 5pt 可见，=0 不渲染；
 5. 首次使用在设置页按「授权」：自动拉起首选浏览器的登录窗；要换方式点「更多授权方式」选浏览器，或用「粘贴 Cookie」。
    授权失败会在卡片里显示原因（专用浏览器窗口被占用 / 启动失败 / 登录超时）。
 
 TUI：
 
 - `/plugins` → **TUI 段**有该插件；
-- `/tokenplan` → 标题显示 `Token Plan 额度与优惠 · v0.4.1`；
+- `/tokenplan` → 标题显示 `Token Plan 额度与优惠 · v0.4.2`；
 - 侧栏出现额度条与模型折扣；首次使用在面板里按 `a` 授权。
 
 首次授权后凭证用 DPAPI 加密保存在 `%LOCALAPPDATA%\alibabatokenplan\`，升级/重启不会丢失。
@@ -82,10 +82,10 @@ TUI：
 - 插件缓存：~/.cache/opencode/npm/@te-river/
 
 硬规则（违反会导致插件不显示或被标 failed）
-1. 0.4.1 起三个入口：. = server（Desktop）、./tui = TUI、./gui-experimental = Desktop GUI（指向 gui/plugin.toml）；不要把入口互换。
+1. 0.4.2 起三个入口：. = server（Desktop）、./tui = TUI、./gui-experimental = Desktop GUI（指向 gui/plugin.toml）；不要把入口互换。
 2. Desktop 2.6.0+ 注册在 opencode.jsonc 的 plugins[]；TUI 注册在 cli.json 的 plugins[]。两个文件都写是正常配置，不是故障。
 3. tui.json 的 plugin[] 不是 V2 注册点，保持为空。
-4. 优先安装钉住版本（如 0.4.1），不要依赖 @latest（registry 元数据经常滞后）。
+4. 优先安装钉住版本（如 0.4.2），不要依赖 @latest（registry 元数据经常滞后）。
 5. 安装后必须让用户完全退出对应宿主（Desktop / TUI）再重开；新会话不会重载插件。
 6. Desktop 2.6.0 首次加载 GUI 会请求批准 server-write capability（gui/plugin.toml 声明，RPC 必需）；必须让用户允许，拒绝后面板/设置页/dialog 都不出现。
 7. 不要删除 ~/.local/share/... 或 %LOCALAPPDATA%\alibabatokenplan\：凭证/本地用量历史/浏览器 profile 在里面。
@@ -97,33 +97,33 @@ TUI：
    （Windows 用 Copy-Item，时间戳用 Get-Date -Format yyyyMMdd-HHmmss）
 
 2) 安装：
-   opencode plugin add "@te-river/opencode-alibabatokenplan@0.4.1"
+   opencode plugin add "@te-river/opencode-alibabatokenplan@0.4.2"
    若 404/tarball Not found：等待 2–5 分钟重试，不要改用本地目录长期运行。
 
 3) 按宿主注册：
-   - Desktop 2.6.0+：opencode.jsonc 的 plugins[] 含 "@te-river/opencode-alibabatokenplan@0.4.1"。
+   - Desktop 2.6.0+：opencode.jsonc 的 plugins[] 含 "@te-river/opencode-alibabatokenplan@0.4.2"。
    - TUI：cli.json 的 plugins[] 含同一钉版；tui.json 的 plugin[] 为空。
    - 两个都写是允许的；不要按 0.2.x 的旧规则删除 opencode.jsonc 条目。
 
 4) 验证安装：
-   opencode plugin list        # 应出现 @te-river/opencode-alibabatokenplan@0.4.1
-   检查缓存目录存在：~/.cache/opencode/npm/@te-river/opencode-alibabatokenplan@0.4.1/
+   opencode plugin list        # 应出现 @te-river/opencode-alibabatokenplan@0.4.2
+   检查缓存目录存在：~/.cache/opencode/npm/@te-river/opencode-alibabatokenplan@0.4.2/
    发布包应含 gui/plugin.toml、gui/init.js、dist/server.js、dist/tui.js（不再有 dist/gui-experimental.cjs）。
 
 5) 让用户完全退出并重开对应宿主，然后检查：
    Desktop：
    - 首次加载批准 server-write capability；
-   - Settings > Extensions > Token Plan：显示版本 v0.4.1 与授权状态；
+   - Settings > Extensions > Token Plan：显示版本 v0.4.2 与授权状态；
    - 侧栏 Token Plan 标签 / 命令面板「打开 Token Plan」可用；命令「Token Plan 授权」（mod+shift+t）弹出授权 dialog；
    - 三条用量与模型折扣可见，授权按钮可点。
    TUI：
    - /plugins：TUI 段有该插件；
-   - /tokenplan：标题含版本号 v0.4.1；
+   - /tokenplan：标题含版本号 v0.4.2；
    - 侧栏：月额度条（未用白色实心、已用灰色虚、百分比按用量变色），近7天/近5h 消耗条（周期段黄/青）。
 
 常见故障
 - Desktop 看不到 Token Plan：opencode.jsonc 没写该包，或 Desktop 未完全重启；检查 Settings > Extensions。
-- Desktop 日志提示忽略 GUI / 面板与设置页都不出现：Desktop < 2.6.0，或装的仍是 0.3.0–0.3.6（旧 CJS GUI）；升级 Desktop 2.6.0+ 与 0.4.1+。首次加载拒绝 server-write capability 也会导致 GUI 不加载，让用户在插件设置里重新允许。
+- Desktop 日志提示忽略 GUI / 面板与设置页都不出现：Desktop < 2.6.0，或装的仍是 0.3.0–0.3.6（旧 CJS GUI）；升级 Desktop 2.6.0+ 与 0.4.2+。首次加载拒绝 server-write capability 也会导致 GUI 不加载，让用户在插件设置里重新允许。
 - TUI 看不到插件：只写了 tui.json，移到 cli.json。
 - Server 段红色 failed：确认装的是 0.3.0+（0.2.x 的根导出是 TUI，会被标 failed）。
 - 界面还是旧版：宿主进程未真正退出，看版本号确认。

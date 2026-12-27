@@ -3,6 +3,16 @@
 All notable changes to this project will be documented in this file.
 格式参照 https://keepachangelog.com/zh-CN/1.1.0/
 
+## [0.4.2] - 2026-12-27
+
+### Fixed
+- Desktop GUI 进度条改为**连续百分比宽度**（`fmt.barParts` / `fmt.periodBarParts`，4 位小数、非科学计数法、极小正宽不归零）：不再按 16 字符 `round(pct/100*16)` 取整，月额度剩 2.9% / 0.1% / 1 个点数时不再因取整变 0 而丢失未用段
+- **所有非 0 段（未用/周期/已用）均带 `minW: 5`**（至少 5pt 可见，除非为 0）；`=0` 的段不渲染（剩余为 0 → 无未用段；used=0 → 无已用段）；周期段改连续宽度后同样至少 5pt（不再放大成一整格，也不因极小被舍成 0）
+
+### Changed
+- `gui/format.js` 移除 `usageBar`/`segmentedBar`/`barSegments` 三个 16 字符导出，改为 `barParts`/`periodBarParts`（仅 GUI 路径）；TUI 的 `src/tui/format.ts` 16 字符 `█/▒/░` 规则与测试保持不变
+- 版本 0.4.2（`package.json` / `package-lock.json` / `gui/plugin.toml`）；测试 173 条
+
 ## [0.4.1] - 2026-12-27
 
 ### Fixed

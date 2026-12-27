@@ -2736,7 +2736,7 @@ async function advanceWait(harness, seconds) {
 
 function sampleGuiPanel() {
   return {
-    version: "0.4.1",
+    version: "0.4.2",
     fetchedAt: new Date(2026, 0, 2, 3, 4, 5).toISOString(),
     fromCache: false,
     auth: { state: "none", source: null, storage: "none", recovery: { attemptedAt: null, ok: null } },
@@ -2841,49 +2841,98 @@ function createGuiStore(rpc) {
 
 // ───────────── gui/format.js ─────────────
 
-guiTest("GUI format：usageBar 未用 █ / 已用 ░，固定宽度、夹取 0–100、非法值空串", () => {
-  const { usageBar } = guiFormat;
-  assert.equal(usageBar(0), "█".repeat(16));
-  assert.equal(usageBar(50), "█".repeat(8) + "░".repeat(8));
-  assert.equal(usageBar(100), "░".repeat(16));
-  assert.equal(usageBar(42.5, 16), "█".repeat(9) + "░".repeat(7));
-  assert.equal(usageBar(42.5, 10), "█".repeat(6) + "░".repeat(4));
-  assert.equal(usageBar(-10), "█".repeat(16));
-  assert.equal(usageBar(150), "░".repeat(16));
-  assert.equal(usageBar(50).length, 16);
-  for (const bad of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY]) assert.equal(usageBar(bad), "");
+guiTest("GUI format：barParts 连续百分比（未用=100−used / 已用=used，零宽段跳过、夹取 0–100）", () => {
+  const { barParts } = guiFormat;
+  assert.deepEqual(barParts(0), [{ kind: "unused", percent: 100 }]);
+  assert.deepEqual(barParts(50), [{ kind: "unused", percent: 50 }, { kind: "used", percent: 50 }]);
+  assert.deepEqual(barParts(100), [{ kind: "used", percent: 100 }]);
+  assert.deepEqual(barParts(-10), [{ kind: "unused", percent: 100 }]);
+  assert.deepEqual(barParts(150), [{ kind: "used", percent: 100 }]);
+  // 月额度剩 2.9% 的截图场景：未用段必须保留非零宽度
+  const shot = barParts(97.06);
+  assert.equal(shot.length, 2);
+  assert.equal(shot[0].kind, "unused");
+  assert.ok(Math.abs(shot[0].percent - 2.94) < 1e-9, String(shot[0].percent));
+  assert.ok(Math.abs(shot[1].percent - 97.06) < 1e-9);
+  assert.ok(Math.abs(shot.reduce((sum, part) => sum + part.percent, 0) - 100) < 1e-9, "分段宽度和应为 100");
+  // 剩 1 个点数（44999/45000）：未用段仍 >0，不按格取整成 0
+  const tiny = barParts((44999 / 45000) * 100);
+  assert.equal(tiny[0].kind, "unused");
+  assert.ok(tiny[0].percent > 0 && tiny[0].percent < 0.01, String(tiny[0].percent));
+  for (const bad of [null, undefined, Number.NaN, Number.POSITIVE_INFINITY]) assert.deepEqual(barParts(bad), []);
 });
 
-guiTest("GUI format：barSegments 按 █/▒/░ 分类并合并连续段（未知字符归 used）", () => {
-  const { barSegments } = guiFormat;
-  assert.deepEqual(barSegments("██▒▒░░░"), [
-    { kind: "unused", text: "██" },
-    { kind: "period", text: "▒▒" },
-    { kind: "used", text: "░░░" },
-  ]);
-  assert.deepEqual(barSegments("▒"), [{ kind: "period", text: "▒" }]);
-  assert.deepEqual(barSegments("░█▒"), [
-    { kind: "used", text: "░" },
-    { kind: "unused", text: "█" },
-    { kind: "period", text: "▒" },
-  ]);
-  assert.deepEqual(barSegments("?"), [{ kind: "used", text: "?" }]);
-  assert.deepEqual(barSegments(""), []);
-});
+guiTest("GUI format：periodBarParts 连续百分比（周期=min(period, used)；track=used−period；minW 5 由 barNode 统一施加）", () => {
+  const { periodBarParts } = guiFormat;
+  const near = (actual, expected, label) => assert.ok(Math.abs(actual - expected) < 1e-9, `${label}: ${actual} != ${expected}`);
+  const kinds = (parts) => parts.map((part) => part.kind);
 
-guiTest("GUI format：segmentedBar 未用█→周期▒→已用░，总宽固定，周期>0 至少 1 格", () => {
-  const { segmentedBar } = guiFormat;
-  assert.equal(segmentedBar(50, 25, 16), "█".repeat(8) + "▒".repeat(4) + "░".repeat(4));
-  assert.equal(segmentedBar(100, 25, 16), "▒".repeat(4) + "░".repeat(12));
-  assert.equal(segmentedBar(50, 0, 16), "█".repeat(8) + "░".repeat(8));
-  assert.equal(segmentedBar(50, 1, 16), "█".repeat(8) + "▒" + "░".repeat(7));
-  assert.equal(segmentedBar(50, 90, 16), "█".repeat(8) + "▒".repeat(8));
-  assert.equal(segmentedBar(0, 10, 16), "█".repeat(16));
-  assert.equal(segmentedBar(100, 100, 16), "▒".repeat(16));
-  assert.equal(segmentedBar(50, null, 16), "█".repeat(8) + "░".repeat(8));
-  assert.equal(segmentedBar(50, Number.NaN, 16), "█".repeat(8) + "░".repeat(8));
-  assert.equal(segmentedBar(50, 25, 16).length, 16);
-  for (const bad of [null, undefined, Number.NaN]) assert.equal(segmentedBar(bad, 25, 16), "");
+  let parts = periodBarParts(50, 25);
+  assert.deepEqual(kinds(parts), ["unused", "period", "used"]);
+  near(parts[0].percent, 50, "unused");
+  near(parts[1].percent, 25, "period");
+  near(parts[2].percent, 25, "track");
+
+  parts = periodBarParts(97.06, 14.2);
+  assert.deepEqual(kinds(parts), ["unused", "period", "used"]);
+  near(parts[0].percent, 2.94, "unused 97.06");
+  near(parts[1].percent, 14.2, "period 14.2");
+  near(parts[2].percent, 82.86, "track 82.86");
+
+  // 极小周期：连续宽度（不按格取整；minW 5 由 barNode 统一施加）
+  parts = periodBarParts(97.06, 0.0067);
+  assert.deepEqual(kinds(parts), ["unused", "period", "used"]);
+  near(parts[0].percent, 2.94, "unused");
+  near(parts[1].percent, 0.0067, "tiny period");
+
+  // 周期占已用空间的一部分（不是未用空间）；超过 100−unused(=used) 才夹到 used
+  parts = periodBarParts(90, 50);
+  assert.deepEqual(kinds(parts), ["unused", "period", "used"]);
+  near(parts[0].percent, 10, "unused 90");
+  near(parts[1].percent, 50, "period 90/50");
+  near(parts[2].percent, 40, "track 90/50");
+  parts = periodBarParts(50, 90);
+  assert.deepEqual(kinds(parts), ["unused", "period"]);
+  near(parts[1].percent, 50, "period clamped 50");
+  parts = periodBarParts(50, 150);
+  assert.deepEqual(kinds(parts), ["unused", "period"]);
+  near(parts[1].percent, 50, "period clamped 100");
+
+  // used=100：无未用段；used=0：全部未用，周期无空间
+  parts = periodBarParts(100, 25);
+  assert.deepEqual(kinds(parts), ["period", "used"]);
+  near(parts[0].percent, 25, "period at used 100");
+  near(parts[1].percent, 75, "track at used 100");
+  assert.deepEqual(periodBarParts(100, 100), [{ kind: "period", percent: 100 }]);
+  assert.deepEqual(periodBarParts(0, 10), [{ kind: "unused", percent: 100 }]);
+
+  // period 缺失/非法/负数按 0 → 只剩未用 + 轨道
+  for (const period of [0, null, undefined, Number.NaN, -5, Number.POSITIVE_INFINITY]) {
+    parts = periodBarParts(50, period);
+    assert.deepEqual(kinds(parts), ["unused", "used"]);
+    near(parts[0].percent, 50, "unused");
+    near(parts[1].percent, 50, "track");
+  }
+  for (const bad of [null, undefined, Number.NaN]) assert.deepEqual(periodBarParts(bad, 25), []);
+  // used 越界夹取到 0–100；任意合法输入的分段宽度和恒为 100
+  assert.deepEqual(periodBarParts(-10, 5), [{ kind: "unused", percent: 100 }]);
+  parts = periodBarParts(150, 25);
+  assert.deepEqual(kinds(parts), ["period", "used"]);
+  near(parts[0].percent, 25, "period used>100");
+  near(parts[1].percent, 75, "track used>100");
+  for (const [used, period] of [
+    [50, 25],
+    [97.06, 14.2],
+    [100, 25],
+    [150, 60],
+    [50, 90],
+    [85.4, 0.04],
+    [0, 0],
+    [97.06, 0.0067],
+  ]) {
+    const sum = periodBarParts(used, period).reduce((acc, part) => acc + part.percent, 0);
+    assert.ok(Math.abs(sum - 100) < 1e-9, `periodBarParts(${used}, ${period}) 宽度和 ${sum} 应为 100`);
+  }
 });
 
 guiTest("GUI format：percent / remainingOf 一位小数与非法值兜底", () => {
@@ -3187,7 +3236,7 @@ guiTest("GUI store：status 400/404 未就绪竞态短退避重试，成功前�
     await advanceWait(env.harness, 1.5);
     assert.equal(env.calls("status").length, 3);
     await env.harness.flush();
-    assert.equal(env.store.state.data.version, "0.4.1");
+    assert.equal(env.store.state.data.version, "0.4.2");
     assert.equal(env.store.state.error, null);
     assert.equal(env.store.state.refreshing, false);
     assert.equal(env.toasts.length, 0);
@@ -3275,7 +3324,7 @@ guiTest("GUI store：refresh 进行中重入被忽略（不并发、不提前清
     first.resolve(rpcOk(sampleGuiPanel()));
     pending = null;
     await env.harness.flush();
-    assert.equal(env.store.state.data.version, "0.4.1");
+    assert.equal(env.store.state.data.version, "0.4.2");
     assert.equal(env.store.state.refreshing, false);
 
     const second = deferred();
@@ -4177,7 +4226,7 @@ guiTest("GUI init：面板/设置页/dialog 渲染同步返回 ui 节点，Memo 
     assert.equal(memoCalls[0].version, env.version());
     assert.ok(memoCalls[0].version >= 1);
     const panelText = uiStrings(panelNode).join("\n");
-    for (const expected of ["Token Plan", "v0.4.1", "套餐", "月额度", "近 7 天", "近 5 小时", "模型折扣", "授权"]) {
+    for (const expected of ["Token Plan", "v0.4.2", "套餐", "月额度", "近 7 天", "近 5 小时", "模型折扣", "授权"]) {
       assert.ok(panelText.includes(expected), `面板缺少文案 ${expected}`);
     }
     assert.ok(panelText.includes("≈32,655/45,000"), "credits.exact=false 应带 ≈");
@@ -4421,8 +4470,10 @@ guiTest("GUI init：进度条为满宽分段 row（ui.box 百分比宽度 sum≈
       for (const box of boxes) {
         assert.equal(box.__ui, "box");
         assert.equal(box.args[0].h, 8);
-        assert.match(box.args[0].w, /^\d+\.\d{3}%$/);
+        assert.match(box.args[0].w, /^\d+\.\d{4}%$/);
         sum += Number.parseFloat(box.args[0].w);
+        // 所有非 0 段（未用/周期/已用）都必须带 minW 5
+        assert.equal(box.args[0].minW, 5);
       }
       assert.ok(Math.abs(sum - 100) < 0.01, `宽度和 ${sum} 应≈100`);
     }
@@ -4433,7 +4484,7 @@ guiTest("GUI init：进度条为满宽分段 row（ui.box 百分比宽度 sum≈
     const widths = (index) => bars[index].args[1].map((box) => Number.parseFloat(box.args[0].w));
     assert.deepEqual(widths(0), [50, 50]);
     assert.deepEqual(widths(1), [50, 25, 25]);
-    assert.deepEqual(widths(2), [50, 6.25, 43.75]);
+    assert.deepEqual(widths(2), [50, 4.5, 45.5]);
     // 进度条不再用 ui.rich 画 █/▒/░ 字符条（仅来源链接可用 rich）
     let charBars = 0;
     walkUi(node, (uiNode) => {
@@ -4443,7 +4494,19 @@ guiTest("GUI init：进度条为满宽分段 row（ui.box 百分比宽度 sum≈
     });
     assert.equal(charBars, 0);
 
-    // 非整百分比边界：usedPercent 12.6 / week 1.2 / 5h 35.6 的段宽与颜色
+    // 要求 contract 1.20：不得出现 progressBar 节点；box props 不得带显式 undefined（宿主会告警）
+    let progressBars = 0;
+    let undefinedProps = 0;
+    walkUi(node, (uiNode) => {
+      if (uiNode.__ui === "progressBar") progressBars += 1;
+      if (uiNode.__ui === "box" && uiNode.args[0]) {
+        for (const value of Object.values(uiNode.args[0])) if (value === undefined) undefinedProps += 1;
+      }
+    });
+    assert.equal(progressBars, 0);
+    assert.equal(undefinedProps, 0);
+
+    // 非整百分比边界：usedPercent 12.6 / week 1.2 / 5h 35.6（周期超过剩余 → 夹到剩余并列）的连续段宽
     const p2 = sampleGuiPanel();
     p2.quota.window.usedPercent = 12.6;
     p2.usage.weekUsedPercent = 1.2;
@@ -4459,9 +4522,9 @@ guiTest("GUI init：进度条为满宽分段 row（ui.box 百分比宽度 sum≈
       });
       assert.equal(bars2.length, 3);
       const widths2 = (index) => bars2[index].args[1].map((box) => Number.parseFloat(box.args[0].w));
-      assert.deepEqual(widths2(0), [87.5, 12.5]);
-      assert.deepEqual(widths2(1), [87.5, 6.25, 6.25]);
-      assert.deepEqual(widths2(2), [87.5, 12.5]);
+      assert.deepEqual(widths2(0), [87.4, 12.6]);
+      assert.deepEqual(widths2(1), [87.4, 1.2, 11.4]);
+      assert.deepEqual(widths2(2), [87.4, 12.6]);
       assert.deepEqual(bars2[0].args[1].map((box) => box.args[0].fill), ["surface-inverse", "surface-3"]);
       assert.deepEqual(bars2[1].args[1].map((box) => box.args[0].fill), ["surface-inverse", "status-warning", "surface-3"]);
       assert.deepEqual(bars2[2].args[1].map((box) => box.args[0].fill), ["surface-inverse", "#56B6C2"]);
@@ -4475,6 +4538,144 @@ guiTest("GUI init：进度条为满宽分段 row（ui.box 百分比宽度 sum≈
   } finally {
     env.restore();
   }
+});
+
+guiTest("GUI init：进度条连续百分比 + 所有非 0 段 minW 5（剩 2.9% / 0.1% / 1 点 / 0；周期段极小也 minW 5）", async () => {
+  const view = { dark: true, reducedMotion: false, Memo: (_k, _v, build) => build(), Handler: (fn) => fn };
+  const renderBars = async (mutate) => {
+    const panel = sampleGuiPanel();
+    mutate(panel);
+    const env = await setupGuiInit({ rpc: (_rpcId, method) => rpcOk(method === "status" ? panel : defaultGuiOutput(method)) });
+    try {
+      const node = env.registered.panels[0].render(view, { sessionId: "s" });
+      const bars = [];
+      walkUi(node, (uiNode) => {
+        if (uiNode.__ui === "row" && uiNode.args[0] && uiNode.args[0].w === "full" && uiNode.args[0].h === 8) {
+          bars.push(uiNode);
+        }
+      });
+      assert.equal(bars.length, 3);
+      const grid = bars.map((bar) =>
+        bar.args[1].map((box) => ({ ...box.args[0], pct: Number.parseFloat(box.args[0].w) })),
+      );
+      for (const boxes of grid) {
+        assert.ok(boxes.length > 0);
+        for (const box of boxes) {
+          assert.equal(box.minW, 5, `所有非 0 段（${box.fill}）都必须 minW 5`);
+          assert.ok(box.pct > 0, `零宽段不得渲染：${box.w}`);
+        }
+      }
+      return grid;
+    } finally {
+      env.restore();
+    }
+  };
+
+  // 截图场景：月额度 used 97.06 → 剩 2.94% 未用盒；7d period 14.2；5h period 极小 0.0067；各段均 minW 5
+  let bars = await renderBars((panel) => {
+    panel.quota.window.usedPercent = 97.06;
+    panel.usage.weekUsedPercent = 14.2;
+    panel.usage.fiveHourUsedPercent = 0.0067;
+  });
+  const month = bars[0];
+  assert.equal(month.length, 2);
+  assert.equal(month[0].fill, "surface-inverse");
+  assert.ok(Math.abs(month[0].pct - 2.94) < 1e-9, `unused w=${month[0].w}`);
+  assert.equal(month[0].minW, 5);
+  assert.equal(month[1].fill, "surface-3");
+  assert.ok(Math.abs(month[1].pct - 97.06) < 1e-9);
+  assert.equal(month[1].minW, 5);
+  const week = bars[1];
+  assert.equal(week.length, 3);
+  assert.equal(week[0].minW, 5);
+  assert.ok(Math.abs(week[0].pct - 2.94) < 1e-9);
+  assert.equal(week[1].fill, "status-warning");
+  assert.ok(Math.abs(week[1].pct - 14.2) < 1e-9);
+  assert.equal(week[1].minW, 5);
+  assert.ok(Math.abs(week[2].pct - 82.86) < 1e-9);
+  assert.equal(week[2].minW, 5);
+  assert.ok(Math.abs(week.reduce((sum, box) => sum + box.pct, 0) - 100) < 1e-6);
+  const five = bars[2];
+  assert.equal(five.length, 3);
+  assert.equal(five[1].fill, "#56B6C2");
+  assert.ok(five[1].pct > 0, `period 极小仍须非零：${five[1].w}`);
+  assert.match(five[1].w, /^\d+\.\d{4}%$/, "宽度不得用科学计数法");
+  assert.equal(five[1].w, "0.0067%", "0.0067% 周期段应原样保留四位小数宽度");
+  assert.equal(five[1].minW, 5, "周期段极小也 minW 5");
+  assert.equal(five[0].minW, 5);
+
+  // 剩 0.1% → 未用盒 0.1% + minW 5
+  bars = await renderBars((panel) => {
+    panel.quota.window.usedPercent = 99.9;
+    panel.usage.weekUsedPercent = 0;
+    panel.usage.fiveHourUsedPercent = null;
+  });
+  assert.equal(bars[0][0].minW, 5);
+  assert.ok(Math.abs(bars[0][0].pct - 0.1) < 1e-9);
+
+  // 剩 1 点（1/45000 ≈ 0.0022%）：未用盒 w 非零（不四舍五入成 0）+ minW 5
+  bars = await renderBars((panel) => {
+    panel.quota.window.usedPercent = (44999 / 45000) * 100;
+    panel.usage.weekUsedPercent = 0;
+    panel.usage.fiveHourUsedPercent = 0;
+  });
+  assert.equal(bars[0].length, 2);
+  assert.ok(bars[0][0].pct > 0, `1 点剩余的未用盒不能被舍成 0：${bars[0][0].w}`);
+  assert.match(bars[0][0].w, /^\d+\.\d{4}%$/);
+  assert.equal(bars[0][0].w, "0.0022%", "1/45000 剩余应写成 0.0022%");
+  assert.equal(bars[0][0].minW, 5);
+
+  // 极小正宽落进 toFixed(4) 的 0.0000 时归到 0.0001%（不归零、非科学计数法）+ minW 5
+  bars = await renderBars((panel) => {
+    panel.quota.window.usedPercent = 99.99996;
+    panel.usage.weekUsedPercent = 0;
+    panel.usage.fiveHourUsedPercent = 0;
+  });
+  assert.equal(bars[0].length, 2);
+  assert.equal(bars[0][0].fill, "surface-inverse");
+  assert.equal(bars[0][0].w, "0.0001%", `极小正宽不得写成 0%：${bars[0][0].w}`);
+  assert.equal(bars[0][0].minW, 5);
+  assert.equal(bars[0][1].fill, "surface-3");
+  assert.equal(bars[0][1].w, "100.0000%");
+  assert.equal(bars[0][1].minW, 5);
+  assert.doesNotMatch(`${bars[0][0].w}${bars[0][1].w}`, /e[+-]?\d/i, "宽度不得用科学计数法");
+
+  // 剩 0（usedPercent 100）→ 只渲染已用盒（surface-3 + minW 5），不渲染未用盒
+  bars = await renderBars((panel) => {
+    panel.quota.window.usedPercent = 100;
+    panel.usage.weekUsedPercent = 0;
+    panel.usage.fiveHourUsedPercent = 0;
+  });
+  assert.equal(bars[0].length, 1);
+  assert.equal(bars[0][0].fill, "surface-3");
+  assert.ok(Math.abs(bars[0][0].pct - 100) < 1e-9);
+  assert.equal(bars[0][0].minW, 5);
+
+  // 剩 100%（usedPercent 0）→ 只渲染未用盒（surface-inverse + minW 5），不渲染已用盒
+  bars = await renderBars((panel) => {
+    panel.quota.window.usedPercent = 0;
+    panel.usage.weekUsedPercent = 0;
+    panel.usage.fiveHourUsedPercent = 0;
+  });
+  assert.equal(bars[0].length, 1);
+  assert.equal(bars[0][0].fill, "surface-inverse");
+  assert.ok(Math.abs(bars[0][0].pct - 100) < 1e-9);
+  assert.equal(bars[0][0].minW, 5);
+
+  // 周期超过剩余 → 夹到 used 空间（50% 剩余 + 90% 周期 → 周期 50%，无轨道盒）；period 无数据 → 无 period 盒
+  bars = await renderBars((panel) => {
+    panel.quota.window.usedPercent = 50;
+    panel.usage.weekUsedPercent = 90;
+    panel.usage.fiveHourUsedPercent = null;
+  });
+  assert.equal(bars[1].length, 2);
+  assert.equal(bars[1][1].fill, "status-warning");
+  assert.ok(Math.abs(bars[1][1].pct - 50) < 1e-9, "周期超过剩余时夹到剩余宽度");
+  assert.equal(bars[1][0].minW, 5);
+  assert.equal(bars[1][1].minW, 5);
+  assert.equal(bars[2].length, 2);
+  assert.deepEqual(bars[2].map((box) => box.fill), ["surface-inverse", "surface-3"]);
+  assert.deepEqual(bars[2].map((box) => box.minW), [5, 5]);
 });
 
 guiTest("GUI init：授权/重新授权一键拉起首选适配器，更多授权方式展开列表，粘贴 Cookie 仍可切换", async () => {
@@ -4780,7 +4981,7 @@ guiTest("GUI 清单：gui/plugin.toml 通过 plugin.schema.json 校验且 versio
 
 guiTest("GUI 清单：package.json 指向 Psychoscript 插件，无旧 Vite/Electron 依赖与清单", () => {
   const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-  assert.equal(pkg.version, "0.4.1");
+  assert.equal(pkg.version, "0.4.2");
   assert.equal(pkg.exports["./gui-experimental"]?.default, "./gui/plugin.toml");
   assert.ok(pkg.files.includes("gui"));
   assert.ok(!pkg.files.includes("dist/gui-experimental.cjs"));

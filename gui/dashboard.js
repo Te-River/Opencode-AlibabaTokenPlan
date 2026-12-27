@@ -7,10 +7,11 @@ const fmt = require("./format");
 const CYAN = ui.hex("#56B6C2");
 const WARNING = "status-warning";
 const DANGER = "status-danger";
-const BAR_WIDTH = 16;
 /** 进度条配色：未用=进度条填充（surface-inverse）、已用=轨道（surface-3）、周期=periodColor。 */
 const BAR_UNUSED = "surface-inverse";
 const BAR_USED = "surface-3";
+/** 进度条每段最小宽度（逻辑点）：所有非 0 段（未用/周期/已用）至少 5pt 可见，=0 的段不渲染。 */
+const BAR_MIN_WIDTH = 5;
 
 /** 共享样式对象冻结后由宿主解码一次（同 UiLayoutProps 约定）。 */
 const CARD = Object.freeze({
@@ -53,19 +54,21 @@ function recoveryFailed(auth) {
   return Boolean(recovery) && recovery.ok === false && recovery.attemptedAt !== null && recovery.attemptedAt !== undefined;
 }
 
+/** 百分比宽度：4 位小数（toFixed 永不输出科学计数法）；极小正值至少写 0.0001% 而不是 0%。 */
+function barWidth(percent) {
+  const text = percent.toFixed(4);
+  return text === "0.0000" && percent > 0 ? "0.0001" : text;
+}
+
 /**
- * 满宽分段进度条：把 16 字符条的段长换算成百分比宽度的 ui.box（不依赖宿主布局宽度）。
- * 未用 `█` → surface-inverse（进度条填充）、周期 `▒` → periodColor、已用 `░` → surface-3（轨道）。
+ * 满宽分段进度条：连续百分比宽度的 ui.box（不依赖宿主布局宽度，也不按 16 字符格取整）。
+ * 未用 → surface-inverse、周期 → periodColor、其余已用 → surface-3；所有非 0 段都带 minW 5（零宽段已由 parts 跳过）。
  */
-function barNode(bar, periodColor) {
-  const boxes = fmt
-    .barSegments(bar)
-    .filter((segment) => segment.text.length > 0)
-    .map((segment) => {
-      const fill =
-        segment.kind === "unused" ? BAR_UNUSED : segment.kind === "period" ? periodColor || BAR_UNUSED : BAR_USED;
-      return ui.box({ w: `${((segment.text.length / BAR_WIDTH) * 100).toFixed(3)}%`, h: 8, fill });
-    });
+function barNode(parts, periodColor) {
+  const boxes = parts.map((part) => {
+    const fill = part.kind === "unused" ? BAR_UNUSED : part.kind === "period" ? periodColor || BAR_UNUSED : BAR_USED;
+    return ui.box({ w: `${barWidth(part.percent)}%`, h: 8, fill, minW: BAR_MIN_WIDTH });
+  });
   return ui.row({ w: "full", h: 8, radius: 4, clip: 4, gap: 0, minW: 0 }, boxes);
 }
 
@@ -91,7 +94,7 @@ function metricCard(opts) {
       ui.text(opts.value, valueProps),
     ]),
   ];
-  if (opts.bar) children.push(barNode(opts.bar.bar, opts.bar.periodColor));
+  if (opts.bar) children.push(barNode(opts.bar.parts, opts.bar.periodColor));
   for (const row of opts.infoRows || []) {
     if (!row.left && !row.right) continue;
     children.push(
@@ -210,7 +213,7 @@ function usageCards(store) {
       label: "月额度",
       value: fmt.percent(fmt.remainingOf(w.usedPercent)),
       ...(monthColor ? { valueColor: monthColor } : {}),
-      bar: { bar: fmt.usageBar(w.usedPercent, BAR_WIDTH) },
+      bar: { parts: fmt.barParts(w.usedPercent) },
       infoRows: [
         { left: monthReset || undefined, right: creditsValue },
         { left: monthTotal ? `合计 ${monthTotal}` : undefined },
@@ -221,7 +224,7 @@ function usageCards(store) {
       value: weekdayMissing ? "数据采集中" : fmt.consumedPercent(weekday),
       ...(weekdayMissing ? {} : { valueColor: WARNING }),
       mutedValue: weekdayMissing,
-      bar: { bar: fmt.segmentedBar(w.usedPercent, weekday, BAR_WIDTH), periodColor: WARNING },
+      bar: { parts: fmt.periodBarParts(w.usedPercent, weekday), periodColor: WARNING },
       infoRows: [
         { left: weekTokens ? `合计 ${weekTokens}` : undefined, right: weekConsumed || undefined, rightColor: WARNING },
       ],
@@ -231,7 +234,7 @@ function usageCards(store) {
       value: fiveHourMissing ? "数据采集中" : fmt.consumedPercent(fiveHour),
       ...(fiveHourMissing ? {} : { valueColor: CYAN }),
       mutedValue: fiveHourMissing,
-      bar: { bar: fmt.segmentedBar(w.usedPercent, fiveHour, BAR_WIDTH), periodColor: CYAN },
+      bar: { parts: fmt.periodBarParts(w.usedPercent, fiveHour), periodColor: CYAN },
       infoRows: [
         { left: fiveHourTokens ? `合计 ${fiveHourTokens}` : undefined, right: fiveHourConsumed || undefined, rightColor: CYAN },
       ],

@@ -1,6 +1,7 @@
-// GUI 纯格式化：与 TUI（src/tui/format.ts）相同的字符规则与文案口径，但独立实现，
+// GUI 纯格式化：与 TUI（src/tui/format.ts）相同的百分比/点数/Token 文案口径，但独立实现，
 // 不 require 任何宿主模块 / core 运行时（GUI 零构建，窗口侧没有 Node）。
-// 规则：未用 `█` 实心、周期消耗 `▒`、已用 `░` 虚；百分比一位小数；消耗量带负号；token 用全称 `Token`。
+// 进度条用连续百分比分段（barParts/periodBarParts），不按 16 字符取整；TUI 的 `█`/`▒`/`░` 字符条规则留在 TUI。
+// 规则：百分比一位小数；消耗量带负号；token 用全称 `Token`。
 
 const DASH = "—";
 const MINUTE_MS = 60_000;
@@ -43,47 +44,47 @@ function remainingOf(usedPercent) {
   return round1(100 - usedPercent);
 }
 
-/** 月额度条：`█` 未用（亮色）在左，`░` 已用（灰虚）在右。 */
-function usageBar(usedPercent, width = 16) {
-  if (usedPercent === null || usedPercent === undefined || !Number.isFinite(usedPercent)) return "";
-  const clamped = Math.max(0, Math.min(100, usedPercent));
-  const used = Math.round((clamped / 100) * width);
-  return "█".repeat(width - used) + "░".repeat(used);
-}
-
 /** 消耗量百分比：带负号表示已消耗，一位小数，零也带符号（`-0.0%`）。 */
 function consumedPercent(value) {
   if (value === null || value === undefined || !Number.isFinite(value)) return DASH;
   return `-${Math.abs(value).toFixed(1)}%`;
 }
 
-/** 叠加条切段：`█` 未用 / `▒` 该周期消耗 / `░` 已用；GUI 逐段上色（周期段 7 天黄、5h 青）。 */
-function barSegments(bar) {
-  const segments = [];
-  for (const char of bar) {
-    const kind = char === "█" ? "unused" : char === "▒" ? "period" : "used";
-    const last = segments[segments.length - 1];
-    if (last && last.kind === kind) last.text += char;
-    else segments.push({ kind, text: char });
-  }
-  return segments;
+/**
+ * 月额度条分段（连续百分比，不按格取整）：未用 = clamp(100−used)，已用 = clamp(used)。
+ * 零宽段不返回；非法值 → []。
+ */
+function barParts(usedPercent) {
+  if (usedPercent === null || usedPercent === undefined || !Number.isFinite(usedPercent)) return [];
+  const used = Math.max(0, Math.min(100, usedPercent));
+  const unused = 100 - used;
+  const parts = [];
+  if (unused > 0) parts.push({ kind: "unused", percent: unused });
+  if (used > 0) parts.push({ kind: "used", percent: used });
+  return parts;
 }
 
 /**
- * 叠加条：未用 █（round(remaining% × width)）→ 周期消耗 ▒（>0 至少 1 格）→ 已用 ░；总宽固定。
- * 周期百分比用未取整的原始差值判断，与 TUI 一致。
+ * 周期叠加条分段（连续百分比）：未用（剩余）→ 周期消耗 → 其余已用/轨道。
+ * 各段最小宽度由 dashboard.js 的 barNode 统一加 minW: 5（所有非 0 段；=0 不渲染）。
+ * unused = clamp(100−used)；period = min(clamp(periodUsedPercent), unused 之外的剩余空间)；track = used − period。
+ * 零宽段不返回；非法月值 → []，period 缺失/非法按 0。
  */
-function segmentedBar(monthUsedPercent, periodUsedPercent, width = 16) {
-  if (monthUsedPercent === null || monthUsedPercent === undefined || !Number.isFinite(monthUsedPercent)) return "";
-  const used = Math.max(0, Math.min(100, monthUsedPercent));
-  const unused = Math.round(((100 - used) / 100) * width);
-  const period =
+function periodBarParts(usedPercent, periodUsedPercent) {
+  if (usedPercent === null || usedPercent === undefined || !Number.isFinite(usedPercent)) return [];
+  const used = Math.max(0, Math.min(100, usedPercent));
+  const unused = 100 - used;
+  const periodRaw =
     periodUsedPercent === null || periodUsedPercent === undefined || !Number.isFinite(periodUsedPercent)
       ? 0
-      : Math.max(0, periodUsedPercent);
-  const wanted = period > 0 ? Math.max(1, Math.round((period / 100) * width)) : 0;
-  const span = Math.min(width - unused, wanted);
-  return "█".repeat(unused) + "▒".repeat(span) + "░".repeat(width - unused - span);
+      : Math.max(0, Math.min(100, periodUsedPercent));
+  const period = Math.min(periodRaw, used);
+  const track = Math.max(0, used - period);
+  const parts = [];
+  if (unused > 0) parts.push({ kind: "unused", percent: unused });
+  if (period > 0) parts.push({ kind: "period", percent: period });
+  if (track > 0) parts.push({ kind: "used", percent: track });
+  return parts;
 }
 
 /** 点数千分位（整数、无单位）。 */
@@ -192,10 +193,9 @@ module.exports = {
   severityColor,
   percent,
   remainingOf,
-  usageBar,
   consumedPercent,
-  barSegments,
-  segmentedBar,
+  barParts,
+  periodBarParts,
   credits,
   consumedCredits,
   creditsPair,
