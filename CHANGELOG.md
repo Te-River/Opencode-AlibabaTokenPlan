@@ -3,6 +3,22 @@
 All notable changes to this project will be documented in this file.
 格式参照 https://keepachangelog.com/zh-CN/1.1.0/
 
+## [0.4.4] - 2026-12-29
+
+### Added
+- 自有 Edge/Chromium profile 会话保持：启动前把 `Default/Preferences` 的 `session.restore_on_startup` 设为 `1`，并加 `--restore-last-session`（与普通 Edge 一样随浏览器重启恢复含 `login_aliyunid_ticket` 的会话 Cookie）；写回原子且容忍缺失/损坏 Preferences
+- 12h 静默保活：`runKeepalive`/`maybeKeepalive`/`keepaliveInfo`（`src/core/quota/credentials.ts`），server 启动 60s 首检 + 每 10min 检查；用无头（CDP 失败退离屏窗口）自有 profile 访问控制台刷新会话（≤18s 轮询、探针 ≤8s），成功替换 cred 并 `persist()`，失败保留原 cred 不动；元数据落盘 `keepalive.json`（`{lastAttemptAt, lastOk}`，不含凭证，`forgetCredential` 清理）
+- 共享 `authBusy` 互斥锁（`isAuthBusy()`）：`login`/`recoverFromBrowser`/`runKeepalive` 串行，保活遇忙跳过，用户登录会 `cancelKeepalive()`
+
+### Changed
+- 登录成功后等待约 6s（`LOGIN_SETTLE_MS` / `LoginDeps.settleMs`）再关浏览器，让 SSO 重定向/会话 Cookie 落盘；settle 后重读 jar/UA，变化则再探针（成功用新 cred，失败保留先前 cred）
+- `recoverFromBrowser` 改用静默启动（`--headless=new` 优先，失败退离屏 `--window-position=-32000,-32000`），过期自愈不再弹可见窗口；`login()` 仍为可见窗口
+- 版本 0.4.4（`package.json` / `package-lock.json` / `gui/plugin.toml`）；测试 183 条
+
+### Fixed
+- 保活修正：`maybeKeepalive` 不再冻结时钟（18s 轮询窗口正常到期，不退化成 60s 超时）；`cancelKeepalive()` 推进 epoch 并返回收尾 Promise，`forgetCredential`/`submitManualCookie`/`login`/`recoverFromBrowser` 先取消并等待在跑保活（登出后旧保活不得回写 cred/persist 或复活授权，profile 可正常删除）；保活只对自有 profile 的 `browser-session` cookie 生效（manual/firefox/bl 跳过）
+- `launchChromium`：`--headless=new` 早退回退离屏窗口（新 freePort），仅离屏/可见早退才报 `cdp-profile-busy`；启动参数不再带 PAGE_URL（`--restore-last-session` 恢复旧标签后不再每次多开控制台标签，无恢复标签时由 `createPageTarget` 打开）；登录 settle 后 UA 读取为 null 时保留旧 UA
+
 ## [0.4.3] - 2026-12-27
 
 ### Changed

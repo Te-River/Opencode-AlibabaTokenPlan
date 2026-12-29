@@ -442,12 +442,59 @@ export interface LaunchDeps {
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   close?: (handle: ChromiumHandle | null) => Promise<void>;
   now?: () => number;
+  /** 静默启动（保活/恢复）：先 --headless=new，CDP 起不来再退到离屏窗口（不弹可见窗）；登录用可见窗口。 */
+  quiet?: boolean;
+}
+
+/**
+ * 让自有 profile 像普通 Edge 一样在重启后恢复会话：`Default/Preferences` 的 `session.restore_on_startup = 1`
+ * （配合启动参数 `--restore-last-session`，浏览器会把含 `login_aliyunid_ticket` 等 session cookie 的会话恢复）。
+ * 只在需要时原子写回；JSON 损坏/缺失容错；任何失败静默（仅影响会话恢复体验，不阻断启动）。
+ */
+export function ensureSessionRestore(profileDir: string): void {
+  try {
+    const file = path.join(profileDir, "Default", "Preferences");
+    let prefs: Record<string, any> = {};
+    try {
+      const raw = JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) prefs = raw as Record<string, any>;
+    } catch {
+      /* 缺失/损坏：从空对象重建 */
+    }
+    const current = prefs.session && typeof prefs.session === "object" && !Array.isArray(prefs.session) ? prefs.session : {};
+    if (current.restore_on_startup === 1) return;
+    prefs.session = { ...current, restore_on_startup: 1 };
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(prefs));
+    fs.renameSync(tmp, file);
+  } catch {
+    /* 写失败不阻断启动 */
+  }
+}
+
+type LaunchMode = "visible" | "headless" | "offscreen";
+
+function launchArgs(port: number, profile: string, mode: LaunchMode): string[] {
+  const args = [
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${profile}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--restore-last-session",
+  ];
+  if (mode === "headless") args.push("--headless=new");
+  else if (mode === "offscreen") args.push("--window-position=-32000,-32000", "--window-size=900,700");
+  // 不把 PAGE_URL 作为命令行参数：--restore-last-session 会恢复上次的控制台标签，再传 URL 会每次启动多开一个
+  // 控制台标签（旧标签累积）。没有恢复标签时由 primeChromiumPage / readChromiumCookies 的 createPageTarget 打开。
+  return args;
 }
 
 /**
  * 起一个带 --remote-debugging-port 的自有 profile 实例；12s 内不就绪 → 清理自己的进程并抛错（调用方可换下一条路）。
  * 子进程提前退出 = 参数被转交给既有实例（profile 正被一个专用浏览器窗口占用）→ 抛 cdp-profile-busy，不再重试撞同一个窗口。
- * 超时两轮都失败 → cdp-launch-failed（不能在 closeChromium 杀进程之后用 exitCode 判早退，否则超时会被误判为占用）。
+ * 超时失败 → cdp-launch-failed（必须在 closeChromium 杀进程前判定早退，否则超时会被误判为占用）。
+ * quiet：静默启动（保活/恢复）先试 `--headless=new`，CDP 起不来再退到离屏窗口（--window-position=-32000,-32000，不弹窗）。
  */
 export async function launchChromium(
   browser: BrowserCandidate,
@@ -460,35 +507,48 @@ export async function launchChromium(
   const sleep = deps.sleep ?? sleepOrAbort;
   const close = deps.close ?? closeChromium;
   const now = deps.now ?? Date.now;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const port = await portOf();
-    const profile = ownProfileDir(browser.id);
-    const child = spawnFn(
-      browser.exe,
-      [`--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", PAGE_URL],
-      { detached: false, stdio: "ignore", windowsHide: false },
-    );
-    const handle: ChromiumHandle = { browserId: browser.id, pid: child.pid ?? -1, port, child };
-    const deadline = now() + CDP_READY_MS;
-    let exitedEarly = false;
-    while (now() < deadline) {
-      if (child.exitCode !== null) {
-        exitedEarly = true;
-        break; // 转交给既有实例后父进程退出 → 我们没有自己的进程
+  const plan: Array<{ mode: LaunchMode; attempts: number }> = deps.quiet
+    ? [
+        { mode: "headless", attempts: 1 },
+        { mode: "offscreen", attempts: 1 },
+      ]
+    : [{ mode: "visible", attempts: 2 }];
+  for (const step of plan) {
+    for (let attempt = 0; attempt < step.attempts; attempt++) {
+      const port = await portOf();
+      const profile = ownProfileDir(browser.id);
+      ensureSessionRestore(profile);
+      const child = spawnFn(browser.exe, launchArgs(port, profile, step.mode), {
+        detached: false,
+        stdio: "ignore",
+        windowsHide: false,
+      });
+      const handle: ChromiumHandle = { browserId: browser.id, pid: child.pid ?? -1, port, child };
+      const deadline = now() + CDP_READY_MS;
+      let exitedEarly = false;
+      while (now() < deadline) {
+        if (child.exitCode !== null) {
+          exitedEarly = true;
+          break; // 转交给既有实例后父进程退出 → 我们没有自己的进程
+        }
+        if (await isReady(port)) return handle;
+        try {
+          await sleep(POLL_MS, signal);
+        } catch {
+          await close(handle); // 用户取消（Esc/关窗/超时）
+          throw new Error("aborted");
+        }
       }
-      if (await isReady(port)) return handle;
-      try {
-        await sleep(POLL_MS, signal);
-      } catch {
-        await close(handle); // 用户取消（Esc/关窗/超时）
-        throw new Error("aborted");
+      // 必须在 close 之前判定：closeChromium 会杀死仍存活的子进程，之后 exitCode/signalCode 必非 null
+      const earlyExit = exitedEarly || child.exitCode !== null || child.signalCode !== null;
+      await close(handle);
+      if (signal.aborted) throw new Error("aborted");
+      if (earlyExit) {
+        // headless 早退（不支持/沙箱等）不是 profile 被占用：继续下一步回退到离屏窗口（新 freePort）
+        if (step.mode === "headless") continue;
+        throw new Error("cdp-profile-busy");
       }
     }
-    // 必须在 close 之前判定：closeChromium 会杀死仍存活的子进程，之后 exitCode/signalCode 必非 null
-    const earlyExit = exitedEarly || child.exitCode !== null || child.signalCode !== null;
-    await close(handle);
-    if (signal.aborted) throw new Error("aborted");
-    if (earlyExit) throw new Error("cdp-profile-busy");
   }
   throw new Error("cdp-launch-failed");
 }

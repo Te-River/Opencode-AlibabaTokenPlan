@@ -54,6 +54,32 @@ let lastRecoveryAttempt: number | null = null;
 let lastRecoveryOk: boolean | null = null;
 let recoveryStateRoot = "";
 
+// 静默保活：每 12h 用无头/离屏自有 profile 访问一次控制台，刷新服务端会话（Aliyun 会话 cookie 约 48h 硬过期）。
+export const KEEPALIVE_INTERVAL_MS = 12 * 60 * 60 * 1000;
+const KEEPALIVE_WAIT_MS = 18_000;
+const KEEPALIVE_TIMEOUT_MS = 60_000;
+let keepaliveLastAttempt: number | null = null;
+let keepaliveLastOk: boolean | null = null;
+let keepaliveStateRoot = "";
+let keepaliveAbort: AbortController | null = null;
+
+// 授权类操作互斥锁（login / recoverFromBrowser / runKeepalive）：静默保活遇忙跳过，绝不并发起浏览器。
+let authBusy = 0;
+let authEpoch = 0;
+let keepaliveDone: Promise<void> | null = null;
+export function isAuthBusy(): boolean {
+  return authBusy > 0;
+}
+/** 取消在跑的静默保活并返回其收尾 Promise；推进 epoch，使旧保活结果不能再回写 cred / persist。 */
+export function cancelKeepalive(): Promise<void> {
+  authEpoch += 1;
+  if (keepaliveAbort) {
+    keepaliveAbort.abort();
+    keepaliveAbort = null;
+  }
+  return keepaliveDone ?? Promise.resolve();
+}
+
 const fail = (kind: QuotaErrorKind, message: string): LoginResult => ({ ok: false, kind, message: redact(message).slice(0, 120) });
 
 // ───────────────────────── 落盘（Δ5 / r5 Δ1） ─────────────────────────
@@ -75,6 +101,51 @@ function legacyCredentialFilePath(): string {
 /** 自愈节流元数据（attemptedAt/ok，不含任何凭证）：跨插件重载/重启保留冷却。 */
 function recoveryFilePath(): string {
   return path.join(credentialRoot(), "recovery.json");
+}
+
+/** 静默保活元数据（lastAttemptAt/lastOk，不含任何凭证）：独立于 recovery.json，跨重启保留节流。 */
+function keepaliveFilePath(): string {
+  return path.join(credentialRoot(), "keepalive.json");
+}
+
+function loadKeepaliveState(): void {
+  const root = credentialRoot();
+  if (root !== keepaliveStateRoot) {
+    keepaliveStateRoot = root;
+    keepaliveLastAttempt = null;
+    keepaliveLastOk = null;
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(keepaliveFilePath(), "utf8")) as any;
+    if (typeof raw?.lastAttemptAt === "number" && Number.isFinite(raw.lastAttemptAt)) {
+      keepaliveLastAttempt = raw.lastAttemptAt;
+      keepaliveLastOk = raw.lastOk === true ? true : raw.lastOk === false ? false : null;
+    }
+  } catch {
+    /* 缺文件/损坏：沿用当前内存值（首次即 null） */
+  }
+}
+
+function saveKeepaliveState(lastAttemptAt: number | null, lastOk: boolean | null): void {
+  keepaliveLastAttempt = lastAttemptAt;
+  keepaliveLastOk = lastOk;
+  const file = keepaliveFilePath();
+  try {
+    if (lastAttemptAt === null && lastOk === null) {
+      fs.rmSync(file, { force: true });
+      return;
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ lastAttemptAt, lastOk }));
+  } catch {
+    /* 元数据写失败不影响内存判定 */
+  }
+}
+
+/** 上次静默保活的可观测信息（不含任何秘密，跨重启读 keepalive.json）；仅观测/测试用，不进 RPC DTO。 */
+export function keepaliveInfo(): { lastAttemptAt: number | null; lastOk: boolean | null } {
+  loadKeepaliveState();
+  return { lastAttemptAt: keepaliveLastAttempt, lastOk: keepaliveLastOk };
 }
 
 function loadRecoveryState(): void {
@@ -354,6 +425,7 @@ export async function probeCredential(deps: CredentialDeps = {}): Promise<Creden
 async function recoverExpired(deps: CredentialDeps): Promise<CredentialState> {
   loadRecoveryState();
   const now = deps.now?.() ?? Date.now();
+  if (isAuthBusy()) return state; // 登录/保活占用中：本轮不自愈，也不写冷却
   if (lastRecoveryAttempt !== null && now - lastRecoveryAttempt < RECOVERY_COOLDOWN_MS) return state;
   // 先落盘「已尝试」：恢复途中进程退出/重载也不会立刻重复起浏览器
   saveRecoveryState(now, null);
@@ -389,11 +461,21 @@ export interface RecoveryDeps {
 }
 
 /**
- * 浏览器静默恢复：firefox-sqlite（只读文件）优先，其次 cdp-own-profile（只起插件自有 profile）。
+ * 浏览器静默恢复：firefox-sqlite（只读文件）优先，其次 cdp-own-profile（只起插件自有 profile，静默无头/离屏，不弹窗）。
  * CDP 就绪后主动导航控制台页触发 SSO，再每 2s 读 Cookie；jar 变化才探针（首罐探一次快速路径）。
  * 绝不碰真实 profile；总超时 60s，任何一步失败都静默返回 null（不重试、不弹窗）。
  */
 export async function recoverFromBrowser(deps: RecoveryDeps = {}): Promise<Cred | null> {
+  await cancelKeepalive();
+  authBusy += 1;
+  try {
+    return await recoverFromBrowserInner(deps);
+  } finally {
+    authBusy -= 1;
+  }
+}
+
+async function recoverFromBrowserInner(deps: RecoveryDeps): Promise<Cred | null> {
   const d = {
     detect,
     readFirefox: readFirefoxCookies,
@@ -421,7 +503,7 @@ export async function recoverFromBrowser(deps: RecoveryDeps = {}): Promise<Cred 
       for (const browser of browsers.filter((b) => b.family === "chromium")) {
         let handle: ChromiumHandle | null = null;
         try {
-          handle = await d.launch(browser, signal);
+          handle = await d.launch(browser, signal, { quiet: true });
           await d.prime(handle.port, signal);
           let lastJar = "";
           while (!signal.aborted) {
@@ -458,12 +540,15 @@ export function credentialSource(): QuotaSource | null {
 }
 
 export async function forgetCredential(): Promise<void> {
+  // 先取消并等静默保活收尾：否则它可能在登出后把 cred 写回 / 重写 credential.json，且浏览器占用 profile 导致删目录失败
+  await cancelKeepalive();
   cred = null;
   state = "none";
   storage = "none";
   saveRecoveryState(null, null);
+  saveKeepaliveState(null, null);
   // 新根 + 迁移遗漏的旧根都清；除此之外本模块不删任何文件
-  for (const file of [credentialFilePath(), legacyCredentialFilePath(), recoveryFilePath()]) {
+  for (const file of [credentialFilePath(), legacyCredentialFilePath(), recoveryFilePath(), keepaliveFilePath()]) {
     try {
       fs.rmSync(file, { force: true });
     } catch {
@@ -496,6 +581,12 @@ export interface LoginDeps {
   probe?: (c: Cred, signal: AbortSignal) => Promise<LoginResult>;
   /** 等待用户在浏览器内登录（默认 waitForLogin）：单测注入以跳过真实 2s 轮询 / 180s 窗口。 */
   waitForLogin?: typeof waitForLogin;
+  /** 登录成功后等待会话 Cookie 落盘的时长（默认 6s）；测试注入缩短。 */
+  settleMs?: number;
+  readChromium?: typeof readChromiumCookies;
+  userAgent?: typeof chromiumUserAgent;
+  sleep?: typeof sleepOrAbort;
+  now?: () => number;
 }
 
 export interface LoginOptions {
@@ -506,12 +597,25 @@ export interface LoginOptions {
   deps?: LoginDeps;
 }
 
+const LOGIN_SETTLE_MS = 6000;
+
 /**
  * 授权：按适配器顺序尝试，全部失败返回分类错误（绝不抛）。
  * CDP 路径的进程清理统一走 finally（成功/超时/取消/异常），只关自己 spawn 的实例。
  * 失败原因透传：profile 被占用 / 浏览器启动失败 / 180s 登录超时各有明确文案（多适配器保留最后一次原因）。
  */
 export async function login(opts: LoginOptions): Promise<LoginResult> {
+  // 用户显式登录优先：中止并等静默保活关掉浏览器（否则同一 profile 立刻再起会挨 cdp-profile-busy）
+  await cancelKeepalive();
+  authBusy += 1;
+  try {
+    return await loginInner(opts);
+  } finally {
+    authBusy -= 1;
+  }
+}
+
+async function loginInner(opts: LoginOptions): Promise<LoginResult> {
   const { signal, onProgress: progress } = opts;
   const d = {
     detect,
@@ -521,6 +625,11 @@ export async function login(opts: LoginOptions): Promise<LoginResult> {
     readBl: readBlToken,
     probe: probeWith,
     waitForLogin,
+    readChromium: readChromiumCookies,
+    userAgent: chromiumUserAgent,
+    sleep: sleepOrAbort,
+    now: Date.now,
+    settleMs: LOGIN_SETTLE_MS,
     ...(opts.deps ?? {}),
   };
   const detected = await d.detect(true);
@@ -568,7 +677,13 @@ export async function login(opts: LoginOptions): Promise<LoginResult> {
       try {
         handle = await d.launch(browser, signal);
         progress({ phase: "waiting-login", secondsLeft: Math.round(TARGET_WINDOW_MS / 1000) });
-        const result = await d.waitForLogin(handle, signal, progress);
+        const result = await d.waitForLogin(handle, signal, progress, d.settleMs, {
+          readChromium: d.readChromium,
+          userAgent: d.userAgent,
+          sleep: d.sleep,
+          probe: d.probe,
+          now: d.now,
+        });
         if (result) {
           cred = result;
           state = "authorized";
@@ -596,38 +711,217 @@ export async function login(opts: LoginOptions): Promise<LoginResult> {
   return lastFailure ?? fail("browser-unavailable", "无法自动读取登录态 · 请在 /tokenplan 粘贴 Cookie");
 }
 
-/** CDP 轮询：每 2s 读一次 cookie，变化即探针；180s 内无果 → null。 */
+interface WaitDeps {
+  readChromium?: typeof readChromiumCookies;
+  userAgent?: typeof chromiumUserAgent;
+  sleep?: typeof sleepOrAbort;
+  probe?: (c: Cred, signal: AbortSignal) => Promise<LoginResult>;
+  now?: () => number;
+}
+
+/**
+ * CDP 轮询：每 2s 读一次 cookie，变化即探针；180s 内无果 → null。
+ * 探针成功后不立刻关浏览器：再等 settleMs（默认 6s）让 SSO 重定向/会话 Cookie 落盘，重读 jar+UA；
+ * jar 变化则再探针一次（成功用新 jar/UA，失败保留先前 cred）；settle 失败/被取消不会把成功变成失败。
+ */
 async function waitForLogin(
   handle: ChromiumHandle,
   signal: AbortSignal,
   progress: (p: { phase: "launching" | "waiting-login" | "verifying" | "closing"; secondsLeft: number }) => void,
+  settleMs: number = LOGIN_SETTLE_MS,
+  deps: WaitDeps = {},
 ): Promise<Cred | null> {
-  const deadline = Date.now() + TARGET_WINDOW_MS;
+  const readChromium = deps.readChromium ?? readChromiumCookies;
+  const userAgent = deps.userAgent ?? chromiumUserAgent;
+  const sleep = deps.sleep ?? sleepOrAbort;
+  const probe = deps.probe ?? probeTimed;
+  const now = deps.now ?? Date.now;
+  const deadline = now() + TARGET_WINDOW_MS;
   let lastJar = "";
-  while (Date.now() < deadline) {
+  while (now() < deadline) {
     if (signal.aborted) return null;
-    progress({ phase: "waiting-login", secondsLeft: Math.ceil((deadline - Date.now()) / 1000) });
+    progress({ phase: "waiting-login", secondsLeft: Math.ceil((deadline - now()) / 1000) });
     try {
-      await sleepOrAbort(COOKIE_POLL_MS, signal);
+      await sleep(COOKIE_POLL_MS, signal);
     } catch {
       return null;
     }
-    const jar = await readChromiumCookies(handle.port, signal);
+    const jar = await readChromium(handle.port, signal);
     if (!jar || jar === lastJar) continue;
     lastJar = jar;
-    progress({ phase: "verifying", secondsLeft: Math.ceil((deadline - Date.now()) / 1000) });
+    progress({ phase: "verifying", secondsLeft: Math.ceil((deadline - now()) / 1000) });
     // 与 Cookie 同一台浏览器的 UA：落盘后每次请求都用它，指纹才对得上
-    const ua = await chromiumUserAgent(handle.port);
+    const ua = await userAgent(handle.port);
     const c: Cred = { kind: "cookie", jar, source: "browser-session", ...(ua ? { ua } : {}) };
-    if ((await probeTimed(c, signal)).ok) return c;
+    if (!(await probe(c, signal)).ok) continue;
+    let settled: Cred = c;
+    if (settleMs > 0) {
+      try {
+        await sleep(settleMs, signal);
+      } catch {
+        /* settle 期间被取消/超时：保留已成功的 cred */
+      }
+      if (!signal.aborted) {
+        const settledJar = await readChromium(handle.port, signal);
+        const settledUa = await userAgent(handle.port);
+        if (settledJar && settledJar !== jar) {
+          const nextUa = settledUa ?? c.ua;
+          const next: Cred = {
+            kind: "cookie",
+            jar: settledJar,
+            source: "browser-session",
+            ...(nextUa ? { ua: nextUa } : {}),
+          };
+          if ((await probe(next, signal)).ok) settled = next;
+        }
+      }
+    }
+    return settled;
   }
   return null;
+}
+
+/** 单测注入（生产不传）：保活用探测/静默启动/导航/读 Cookie/探针/等待/关闭/时钟/超时可替换。 */
+export interface KeepaliveDeps {
+  detect?: typeof detect;
+  launch?: typeof launchChromium;
+  prime?: typeof primeChromiumPage;
+  readChromium?: typeof readChromiumCookies;
+  userAgent?: typeof chromiumUserAgent;
+  probe?: (c: Cred, signal: AbortSignal) => Promise<LoginResult>;
+  sleep?: typeof sleepOrAbort;
+  close?: typeof closeChromium;
+  now?: () => number;
+  timeoutMs?: number;
+}
+
+/** 只有自有 profile 的 browser-session cookie 才能保活：manual/firefox/bl 不走 CDP profile（避免旧 profile cookie 覆盖其它来源）。 */
+function isBrowserSessionCred(): boolean {
+  return Boolean(cred && cred.kind === "cookie" && cred.source === "browser-session");
+}
+
+/**
+ * 静默保活访问：用无头（失败退离屏）的自有 profile 访问控制台（prime 触发 SSO 刷新会话），
+ * 轮询 Cookie（≤18s，jar 变化即探针，探针 ≤8s）；成功替换 cred 并 persist()（顺带清自愈冷却），
+ * 失败保留原 cred 不动（绝不 invalidate），记录 {lastAttemptAt, lastOk} 到 keepalive.json。
+ * 取消/登出会推进 authEpoch：被取消的保活结果不得回写 cred/persist/keepalive.json。
+ */
+export async function runKeepalive(rawDeps: KeepaliveDeps = {}): Promise<boolean> {
+  if (isAuthBusy()) return false;
+  if (!cred || state !== "authorized" || !isBrowserSessionCred()) return false;
+  const epoch = authEpoch;
+  const controller = new AbortController();
+  keepaliveAbort = controller;
+  const inner = runKeepaliveInner(rawDeps, controller, epoch);
+  const done = inner.then(
+    () => undefined,
+    () => undefined,
+  );
+  keepaliveDone = done;
+  try {
+    return await inner;
+  } finally {
+    if (keepaliveDone === done) keepaliveDone = null;
+    if (keepaliveAbort === controller) keepaliveAbort = null;
+  }
+}
+
+async function runKeepaliveInner(rawDeps: KeepaliveDeps, controller: AbortController, epoch: number): Promise<boolean> {
+  if (!cred || state !== "authorized") return false;
+  const d = {
+    detect,
+    launch: launchChromium,
+    prime: primeChromiumPage,
+    readChromium: readChromiumCookies,
+    userAgent: chromiumUserAgent,
+    probe: probeTimed,
+    sleep: sleepOrAbort,
+    close: closeChromium,
+    now: Date.now,
+    ...rawDeps,
+  };
+  const startedAt = d.now();
+  authBusy += 1;
+  const linked = linkAbort(controller.signal, rawDeps.timeoutMs ?? KEEPALIVE_TIMEOUT_MS);
+  let ok = false;
+  let nextCred: Cred | null = null;
+  let handle: ChromiumHandle | null = null;
+  try {
+    try {
+      const { browsers, adapters } = await d.detect(true);
+      if (adapters.includes("cdp-own-profile")) {
+        for (const browser of browsers.filter((b) => b.family === "chromium")) {
+          try {
+            handle = await d.launch(browser, linked.signal, { quiet: true });
+          } catch (err) {
+            if (linked.signal.aborted) break;
+            const reason = err instanceof Error ? err.message : "";
+            if (reason === "cdp-profile-busy") break; // profile 被占用：本轮放弃，不弹窗
+            continue;
+          }
+          await d.prime(handle.port, linked.signal);
+          const deadline = d.now() + KEEPALIVE_WAIT_MS;
+          let lastJar = "";
+          while (!linked.signal.aborted && d.now() < deadline) {
+            const jar = await d.readChromium(handle.port, linked.signal);
+            if (jar && jar !== lastJar) {
+              lastJar = jar;
+              if (linked.signal.aborted) break;
+              const ua = await d.userAgent(handle.port);
+              if (linked.signal.aborted) break;
+              const candidate: Cred = { kind: "cookie", jar, source: "browser-session", ...(ua ? { ua } : {}) };
+              if ((await d.probe(candidate, linked.signal)).ok) {
+                nextCred = candidate;
+                ok = true;
+                break;
+              }
+            }
+            try {
+              await d.sleep(COOKIE_POLL_MS, linked.signal);
+            } catch {
+              break;
+            }
+          }
+          await d.close(handle);
+          handle = null;
+          if (ok || linked.signal.aborted) break;
+        }
+      }
+    } catch {
+      /* 保活失败：保留现有 cred 不动 */
+    }
+    if (epoch !== authEpoch) {
+      // 保活期间被取消/登出/新登录：不得回写 cred 或 persist（keepalive.json 仍按本次失败记录，forget 会随后清掉）
+      ok = false;
+    } else if (ok && nextCred) {
+      cred = nextCred;
+      state = "authorized";
+      await persist(); // 成功即清掉自愈冷却（persist 内 saveRecoveryState(null,null)）
+    }
+    saveKeepaliveState(startedAt, ok);
+    return ok;
+  } finally {
+    if (handle) await d.close(handle).catch(() => {});
+    linked.done();
+    authBusy -= 1;
+  }
+}
+
+/** 调度入口：距上次保活 ≥12h、当前已授权（且是自有 profile 的 browser-session cookie）且无其他授权操作时才跑；跳过不写状态。 */
+export async function maybeKeepalive(deps: KeepaliveDeps = {}): Promise<boolean> {
+  if (isAuthBusy()) return false;
+  if (!cred || state !== "authorized" || !isBrowserSessionCred()) return false;
+  loadKeepaliveState();
+  const now = deps.now?.() ?? Date.now();
+  if (keepaliveLastAttempt !== null && now - keepaliveLastAttempt < KEEPALIVE_INTERVAL_MS) return false;
+  return runKeepalive(deps);
 }
 
 /** Δ4：手动粘贴——≥2 个 name=value 对、无换行；探针通过才落盘。 */
 export async function submitManualCookie(raw: string, signal: AbortSignal): Promise<LoginResult> {
   const jar = normalizeCookieInput(raw);
   if (!jar) return fail("paste-invalid", "Cookie 无效或已过期 · 请重新复制");
+  await cancelKeepalive(); // 与静默保活串行：避免旧保活在手动授权后回写/覆盖 cred
   const c: Cred = { kind: "cookie", jar, source: "manual" };
   const r = await probeWith(c, signal);
   if (!r.ok) return fail("paste-invalid", "Cookie 无效或已过期 · 请重新复制");

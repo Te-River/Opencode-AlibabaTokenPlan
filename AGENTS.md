@@ -28,7 +28,7 @@ npm run build   # 删除 dist → Babel(solid JSX @opentui) → esbuild(tui/serv
 ```powershell
 npm run typecheck              # tsc --noEmit
 npm run build                  # 必须先 build：test 读 dist/core.mjs
-node scripts/test.mjs          # 173 条，自定义 runner + node:test assert，零网络/零宿主
+node scripts/test.mjs          # 183 条，自定义 runner + node:test assert，零网络/零宿主
 node scripts/smoke.mjs         # TUI 加载形状 + gui/plugin.toml 字段 + gui/init.js stub 加载/注册/首帧渲染
 npm run publish:check          # build + test + smoke + npm pack --dry-run
 ```
@@ -69,13 +69,14 @@ npm run publish:check          # build + test + smoke + npm pack --dry-run
 - 进度条（GUI）：`dashboard.js` 的 `barNode` 用 `fmt.barParts` / `fmt.periodBarParts` 返回的**连续百分比**（不按 16 字符格取整）生成满宽 `ui.row({ w:"full", h:8, radius:4, clip:4, gap:0 })` + `ui.box({ w:"<pct>%", fill, minW:3 })`（4 位小数，非科学计数法，极小正宽不归零）；**所有非 0 段（未用/周期/已用）均 `minW: 3`**，`=0` 的段不渲染；未用 `surface-inverse` / 已用 `surface-3` / 周期 `status-warning` 或 `ui.hex("#56B6C2")`；不要用 `ui.rich` 字符条或 `ui.progressBar`（1.22-only，contract 1.20）。TUI 仍是 16 字符 `█/▒/░` 规则（`src/tui/format.ts` 不动）。
 - 授权：`store.quickAuth()` / `reauthorize()` 先 `detect()`，`preferred` 非 `manual-paste` 就直接 `startLogin(preferred)`，否则展开适配器列表；「更多授权方式」保留旧列表入口（已授权卡非破坏性展开，**不得调 `forget()`**，只有「退出登录」/`reauthorize()` 清凭证）；`detect` 失败也展开列表让用户看到 `authError`。
 - 容错：GUI `refresh` 对 `status` 的 400/404（插件加载竞态）退避重试 0.5s/1.5s；`loginState` 轮询容忍 400/404 与连续 2 次瞬时错误（第 3 次才停）。
-- 授权/自愈：`launchChromium` 子进程提前退出 = profile 被专用浏览器窗口占用 → 抛 `cdp-profile-busy`；`login()` 透传「窗口正在运行 / 启动失败 / 登录超时(login-timeout)」文案；`recoverFromBrowser` 导航控制台页 + 2s 轮询（单探针 ≤8s、总超时 60s），失败冷却 30 分钟落盘 `recovery.json`（`forgetCredential` 清）。
+- 授权/自愈：`launchChromium` 子进程提前退出 = profile 被专用浏览器窗口占用 → 抛 `cdp-profile-busy`；`login()` 透传「窗口正在运行 / 启动失败 / 登录超时(login-timeout)」文案；所有自有 profile 启动前 `ensureSessionRestore` 写 `Default/Preferences` 的 `session.restore_on_startup = 1`，参数带 `--restore-last-session`（会话 Cookie 随浏览器重启恢复）；登录探针成功后等 6s（`LOGIN_SETTLE_MS`/`LoginDeps.settleMs`）重读 jar/UA，变了再探针（失败保留旧 cred）再关浏览器；`login`/`recoverFromBrowser`/`runKeepalive` 共享 `authBusy` 互斥（`isAuthBusy()`），`login` 会 `cancelKeepalive()`；`recoverFromBrowser` 用 `{ quiet: true }`（`--headless=new` 优先，CDP 起不来退离屏 `--window-position=-32000,-32000 --window-size=900,700`，不弹窗）导航控制台页 + 2s 轮询（单探针 ≤8s、总超时 60s），失败冷却 30 分钟落盘 `recovery.json`（`forgetCredential` 清）。
+- 静默保活（`runKeepalive` / `maybeKeepalive` / `keepaliveInfo`，`src/server/index.ts` 调度：启动 60s 首检 + 每 10min 检查）：距上次 `lastAttemptAt` ≥12h（`KEEPALIVE_INTERVAL_MS`）且已授权且不忙时，静默启动自有 profile 访问控制台（≤18s 轮询，jar 变化探针 ≤8s），成功替换 cred 并 `persist()`（清自愈冷却）记 `lastOk:true`，失败保留原 cred 记 `lastOk:false`；`keepalive.json` 与 `recovery.json` 独立；插件 dispose 清定时器并 `cancelKeepalive()`。
 - 本地调试 GUI：改 `gui/*.js` 后重启 Desktop（或整包热重载）；`node scripts/smoke.mjs` 覆盖 GUI 加载/注册/首帧渲染。
 
 ## 凭证与状态（禁止误删）
 
 - 状态根：`%LOCALAPPDATA%\alibabatokenplan\`（Linux/macOS `~/.config/alibabatokenplan/`）：
-  - `credential.json`（DPAPI 密文）、`usage-history.json`（8 天本地采样）、`recovery.json`（自愈节流元数据 `{attemptedAt, ok}`，不含凭证）、`browsers/<id>/profile`（插件自有登录态）
+  - `credential.json`（DPAPI 密文）、`usage-history.json`（8 天本地采样）、`recovery.json`（自愈节流元数据 `{attemptedAt, ok}`，不含凭证）、`keepalive.json`（静默保活元数据 `{lastAttemptAt, lastOk}`，不含凭证）、`browsers/<id>/profile`（插件自有登录态，`Default/Preferences` 开启 session restore）
 - 凭证只允许存在于 `src/core/quota/credentials.ts`；不得进入日志、toast、缓存、RPC DTO、错误串。
 - 不要删除/清空该目录，否则用户需要重新授权；测试不得读写真实目录。
 
@@ -83,7 +84,7 @@ npm run publish:check          # build + test + smoke + npm pack --dry-run
 
 - `src/core/**`：纯 Node 数据层（额度、折扣文档解析、token 序列、本地历史、凭证/浏览器）。
 - `src/core/usage-history.ts`：本地累计采样（保留 8 天 / 最多 2000 条，schema v1：at/usedPercent/remainingPercent）。`periodUsage` 基线 = 历史里 `at <= windowStart` 的最近一条（无起点前样本才退化为窗口内最早样本），delta = 当前累计 − 基线（≥0）；掉授权/离线跨过窗口起点不得把基线重置成窗口内首条；无窗口内样本 → `samples=0`/null（「数据采集中」）。7 天 / 5h「合计 xx Token」来自服务端遥测（`usage-series.ts` 尾点），月合计为服务端日点求和。
-- `src/server/**`：server 插件 + 7 个 RPC handler + 30s 缓存/聚合。
+- `src/server/**`：server 插件 + 7 个 RPC handler + 30s 缓存/聚合 + 静默保活调度（`maybeKeepalive` 每 10min 检查一次，12h 节流；dispose 时清定时器/cancelKeepalive）。
 - `src/shared/rpc.ts`：server↔GUI 唯一契约（方法/入参/出参/events）。
 - `src/tui/**`：TUI 表面（侧栏/页脚/`/tokenplan`）。
 - `gui/**`：Desktop 表面（Psychoscript：Panel/Command/SettingsPage/Dialog）；面板含套餐卡（套餐/剩余/到期/加购/Qwenwork）、月额度/近 7 天/近 5 小时三卡（满宽连续百分比进度条，所有非 0 段（未用/周期/已用）均 `minW: 3`，=0 不渲染）、模型折扣（官方顺序、窗口倒计时、现价/原价、来源链接）与授权（一键授权 + 更多授权方式）；数据源时间与窗口倒计时固定北京时间 UTC+8（不依赖宿主时区）。`gui/format.js` 的百分比/点数/Token 文案与 TUI 一致（`Token` 全称，一位小数，周期负号），进度条用连续分段（不按字符取整）；TUI 的 16 字符 `█` 未用 / `▒` 周期 / `░` 已用 规则只在 `src/tui/format.ts`。

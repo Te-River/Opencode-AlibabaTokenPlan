@@ -2359,12 +2359,489 @@ test("browsers launchChromium：早退→cdp-profile-busy；两轮超时→cdp-l
   assert.equal(closesC, 1);
 });
 
+test("browsers ensureSessionRestore：创建/合并 Preferences 的 session.restore_on_startup=1，已是 1 不改写，坏 JSON 容错", () => {
+  const dir = path.join(tmp, "session-restore-profile");
+  fs.rmSync(dir, { recursive: true, force: true });
+  const file = path.join(dir, "Default", "Preferences");
+  browsers.ensureSessionRestore(dir);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { session: { restore_on_startup: 1 } });
+
+  fs.writeFileSync(file, JSON.stringify({ browser: { x: 1 }, session: { keep: true } }));
+  browsers.ensureSessionRestore(dir);
+  let parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(parsed.browser.x, 1);
+  assert.equal(parsed.session.keep, true);
+  assert.equal(parsed.session.restore_on_startup, 1);
+
+  fs.writeFileSync(file, '{ "session": { "restore_on_startup": 1 } }');
+  browsers.ensureSessionRestore(dir);
+  assert.equal(fs.readFileSync(file, "utf8"), '{ "session": { "restore_on_startup": 1 } }', "已是 1 不得改写");
+
+  fs.writeFileSync(file, "{bad json");
+  browsers.ensureSessionRestore(dir);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { session: { restore_on_startup: 1 } });
+
+  fs.writeFileSync(file, JSON.stringify({ session: "oops", other: 2 }));
+  browsers.ensureSessionRestore(dir);
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { session: { restore_on_startup: 1 }, other: 2 });
+  fs.rmSync(dir, { recursive: true, force: true });
+
+  // 写失败（Default 被同名文件占用）必须静默吞掉，不阻断启动
+  const badDir = path.join(tmp, "session-restore-bad");
+  fs.rmSync(badDir, { recursive: true, force: true });
+  fs.mkdirSync(badDir, { recursive: true });
+  fs.writeFileSync(path.join(badDir, "Default"), "not a dir");
+  assert.doesNotThrow(() => browsers.ensureSessionRestore(badDir));
+  fs.rmSync(badDir, { recursive: true, force: true });
+});
+
+test("browsers launchChromium：参数含 --restore-last-session；quiet 先 --headless=new 失败后回退离屏窗口", async () => {
+  const browser = { id: "edge", label: "Edge", exe: "edge.exe", userDataDir: null, family: "chromium" };
+  const fakeChild = () => ({ pid: 1, exitCode: null, signalCode: null });
+
+  let visibleArgs = null;
+  await browsers.launchChromium(browser, new AbortController().signal, {
+    freePort: async () => 9222,
+    spawn: (_exe, args) => {
+      visibleArgs = args;
+      return fakeChild();
+    },
+    cdpReady: async () => true,
+    close: async () => {},
+    sleep: async () => {},
+    now: () => 0,
+  });
+  assert.ok(visibleArgs.includes("--restore-last-session"));
+  assert.ok(!visibleArgs.includes("--headless=new"));
+  assert.ok(!visibleArgs.some((arg) => arg.startsWith("--window-position=")));
+
+  const quietArgs = [];
+  let spawnCount = 0;
+  let t = 0;
+  const handle = await browsers.launchChromium(browser, new AbortController().signal, {
+    quiet: true,
+    freePort: async () => 9333,
+    spawn: (_exe, args) => {
+      quietArgs.push(args);
+      spawnCount += 1;
+      return fakeChild();
+    },
+    cdpReady: async () => spawnCount >= 2,
+    close: async () => {},
+    sleep: async () => {},
+    now: () => {
+      t += spawnCount === 1 ? 15_000 : 0;
+      return t;
+    },
+  });
+  assert.equal(handle.port, 9333);
+  assert.equal(spawnCount, 2);
+  assert.ok(quietArgs[0].includes("--headless=new"));
+  assert.ok(quietArgs[0].includes("--restore-last-session"));
+  assert.ok(!quietArgs[0].some((arg) => arg.startsWith("--window-position=")));
+  assert.ok(quietArgs[1].includes("--window-position=-32000,-32000"));
+  assert.ok(quietArgs[1].includes("--window-size=900,700"));
+  assert.ok(!quietArgs[1].includes("--headless=new"));
+
+  // 启动参数不带 PAGE_URL（避免 --restore-last-session 恢复旧标签后又多开一个控制台标签）
+  assert.ok(!visibleArgs.some((arg) => arg.includes("bailian.console.aliyun.com")));
+
+  // quiet 下 headless 早退（不支持/沙箱）→ 回退离屏窗口（新 freePort），不是 profile 被占用
+  const fallbackArgs = [];
+  const fallbackPorts = [];
+  let fallbackSpawns = 0;
+  const fallback = await browsers.launchChromium(browser, new AbortController().signal, {
+    quiet: true,
+    freePort: async () => {
+      const port = 9500 + fallbackSpawns;
+      fallbackPorts.push(port);
+      return port;
+    },
+    spawn: (_exe, args) => {
+      fallbackSpawns += 1;
+      fallbackArgs.push(args);
+      return fallbackSpawns === 1 ? { pid: 1, exitCode: 0, signalCode: null } : fakeChild();
+    },
+    cdpReady: async () => fallbackSpawns >= 2,
+    close: async () => {},
+    sleep: async () => {},
+    now: () => 0,
+  });
+  assert.equal(fallbackSpawns, 2, "headless 早退必须回退离屏窗口");
+  assert.equal(fallback.port, 9501, "回退必须用新的 freePort");
+  assert.deepEqual(fallbackPorts, [9500, 9501]);
+  assert.ok(fallbackArgs[0].includes("--headless=new"));
+  assert.ok(fallbackArgs[1].includes("--window-position=-32000,-32000"));
+  assert.ok(!fallbackArgs[1].includes("--headless=new"));
+
+  // 离屏也早退 → cdp-profile-busy（两轮都试过）
+  let earlySpawns = 0;
+  await assert.rejects(
+    browsers.launchChromium(browser, new AbortController().signal, {
+      quiet: true,
+      freePort: async () => 9444,
+      spawn: () => {
+        earlySpawns += 1;
+        return { pid: 1, exitCode: 0, signalCode: null };
+      },
+      cdpReady: async () => false,
+      close: async () => {},
+      sleep: async () => {},
+      now: () => 0,
+    }),
+    /cdp-profile-busy/,
+  );
+  assert.equal(earlySpawns, 2, "headless 早退先回退离屏，离屏再早退才报 busy");
+});
+
+test("凭证 login：探针成功后等待 settleMs 重读 jar/UA，jar 变化再探针（成功用新 cred，失败/不变保留旧 cred）", async () => {
+  await withIsolatedState({ ATP_STATE_DIR: "login-settle-state", ATP_STATE_ROOT: "login-settle-root" }, async () => {
+    const edge = { id: "edge", label: "Edge", exe: "edge.exe", userDataDir: null, family: "chromium" };
+    const handle = { browserId: "edge", pid: 1, port: 9222, child: {} };
+    const run = async ({ reads, uas, probeResults, abortOnSettle = false }) => {
+      let readIdx = 0;
+      let uaIdx = 0;
+      const sleeps = [];
+      const probed = [];
+      const controller = new AbortController();
+      const result = await core.login({
+        signal: controller.signal,
+        onProgress: () => {},
+        adapters: ["cdp-own-profile"],
+        deps: {
+          detect: async () => ({ browsers: [edge], adapters: ["cdp-own-profile"], preferred: "cdp-own-profile" }),
+          launch: async () => handle,
+          close: async () => {},
+          readChromium: async () => reads[Math.min(readIdx++, reads.length - 1)],
+          userAgent: async () => uas[Math.min(uaIdx++, uas.length - 1)],
+          sleep: async (ms) => {
+            sleeps.push(ms);
+            if (abortOnSettle && ms === 42) {
+              controller.abort();
+              throw new Error("aborted");
+            }
+          },
+          settleMs: 42,
+          probe: async (c) => {
+            probed.push({ jar: c.jar, ua: c.ua });
+            return { ok: probeResults[Math.min(probed.length - 1, probeResults.length - 1)] };
+          },
+        },
+      });
+      return { result, readIdx, uaIdx, sleeps, probed };
+    };
+    try {
+      // settle 后 jar/ua 变化 → 再探针成功 → 新 jar/ua 被使用（两次 probe 入参可证）
+      const changed = await run({
+        reads: ["jar-old", "jar-new"],
+        uas: ["UA-old", "UA-new"],
+        probeResults: [true, true],
+      });
+      assert.equal(changed.result.ok, true);
+      assert.deepEqual(changed.probed, [
+        { jar: "jar-old", ua: "UA-old" },
+        { jar: "jar-new", ua: "UA-new" },
+      ]);
+      assert.ok(changed.sleeps.includes(42), "探针成功后必须等 settleMs 再关浏览器");
+      assert.equal(changed.readIdx, 2, "settle 后要重读 Cookie");
+      assert.equal(changed.uaIdx, 2, "settle 后要重读 UA");
+
+      // settle 后 jar 不变 → 不重复探针
+      const same = await run({ reads: ["jar-same", "jar-same"], uas: ["UA-1", "UA-1"], probeResults: [true] });
+      assert.equal(same.result.ok, true);
+      assert.deepEqual(same.probed, [{ jar: "jar-same", ua: "UA-1" }]);
+      assert.ok(same.sleeps.includes(42));
+
+      // settle 后 jar 变化但新探针失败 → 保留先前成功 cred（登录仍成功）
+      const failedRetry = await run({
+        reads: ["jar-1", "jar-2"],
+        uas: ["UA-1", "UA-2"],
+        probeResults: [true, false],
+      });
+      assert.equal(failedRetry.result.ok, true);
+      assert.deepEqual(failedRetry.probed.map((p) => p.jar), ["jar-1", "jar-2"]);
+
+      // settle 后 jar 变化但 UA 读不到（null）→ 保留旧 UA
+      const uaFallback = await run({
+        reads: ["jar-u1", "jar-u2"],
+        uas: ["UA-keep", null],
+        probeResults: [true, true],
+      });
+      assert.equal(uaFallback.result.ok, true);
+      assert.deepEqual(uaFallback.probed, [
+        { jar: "jar-u1", ua: "UA-keep" },
+        { jar: "jar-u2", ua: "UA-keep" },
+      ]);
+
+      // settle 期间被取消：不再重读/重探针，保留已成功的首个 cred（登录仍成功）
+      const abortedSettle = await run({
+        reads: ["jar-a", "jar-b"],
+        uas: ["UA-a", "UA-b"],
+        probeResults: [true, true],
+        abortOnSettle: true,
+      });
+      assert.equal(abortedSettle.result.ok, true);
+      assert.deepEqual(abortedSettle.probed, [{ jar: "jar-a", ua: "UA-a" }]);
+      assert.ok(abortedSettle.sleeps.includes(42));
+      assert.equal(abortedSettle.readIdx, 1, "settle 被取消后不得重读 Cookie");
+      assert.equal(abortedSettle.uaIdx, 1, "settle 被取消后不得重读 UA");
+    } finally {
+      await core.forgetCredential();
+    }
+  });
+});
+
+test("凭证 keepalive：12h 节流元数据落盘/损坏容错/未授权跳过/间隔判定/forget 清理", () =>
+  withIsolatedState({ ATP_STATE_DIR: "keepalive-meta-state", ATP_STATE_ROOT: "keepalive-meta-root" }, async () => {
+    const file = path.join(process.env.ATP_STATE_ROOT, "keepalive.json");
+    try {
+      await core.forgetCredential();
+      fs.mkdirSync(process.env.ATP_STATE_ROOT, { recursive: true });
+      fs.writeFileSync(file, "{bad");
+      assert.deepEqual(core.keepaliveInfo(), { lastAttemptAt: null, lastOk: null });
+
+      fs.writeFileSync(file, JSON.stringify({ lastAttemptAt: 1_000, lastOk: false }));
+      assert.deepEqual(core.keepaliveInfo(), { lastAttemptAt: 1_000, lastOk: false });
+
+      // 未授权：跳过且不写/不改状态
+      assert.equal(
+        await core.maybeKeepalive({
+          now: () => 10_000,
+          detect: async () => {
+            throw new Error("unauthorized must not detect");
+          },
+        }),
+        false,
+      );
+      assert.deepEqual(core.keepaliveInfo(), { lastAttemptAt: 1_000, lastOk: false });
+
+      // 非自有 profile 来源（manual / firefox / bl）跳过：不探测、不起浏览器、不写状态
+      for (const rawCred of [
+        { kind: "cookie", jar: "m=1; n=2", source: "manual" },
+        { kind: "cookie", jar: "f=1; g=2", source: "firefox" },
+        { kind: "bearer", token: "tok", source: "bl" },
+      ]) {
+        await core.forgetCredential();
+        await core.probeCredential({ restore: async () => rawCred });
+        let detects = 0;
+        const spy = {
+          detect: async () => {
+            detects += 1;
+            return { browsers: [], adapters: [], preferred: null };
+          },
+        };
+        assert.equal(await core.runKeepalive(spy), false);
+        assert.equal(await core.maybeKeepalive({ ...spy, now: () => 10_000 }), false);
+        assert.equal(detects, 0, `keepalive 不得为 ${rawCred.source} 来源探测/起浏览器`);
+        assert.equal(fs.existsSync(file), false, `keepalive 跳过（${rawCred.source}）不得写 keepalive.json`);
+      }
+
+      // 已授权（browser-session cookie）+ 未满 12h → 跳过，不启动浏览器
+      await core.forgetCredential(); // 清掉上一个 skip 用例的 bl 凭证（probeCredential 有 cred 就不再 restore）
+      fs.writeFileSync(file, JSON.stringify({ lastAttemptAt: 1_000, lastOk: false }));
+      await core.probeCredential({ restore: async () => ({ kind: "cookie", jar: "a=1; b=2", source: "browser-session" }) });
+      let launches = 0;
+      const notDue = await core.maybeKeepalive({
+        now: () => 1_000 + core.KEEPALIVE_INTERVAL_MS - 1,
+        launch: async () => {
+          launches += 1;
+          throw new Error("must not launch");
+        },
+      });
+      assert.equal(notDue, false);
+      assert.equal(launches, 0);
+
+      // 满 12h → 进入 runKeepalive（无 chromium 适配器 → 失败并落盘 false）
+      const dueAt = 1_000 + core.KEEPALIVE_INTERVAL_MS;
+      const due = await core.maybeKeepalive({
+        now: () => dueAt,
+        detect: async () => ({ browsers: [], adapters: ["manual-paste"], preferred: "manual-paste" }),
+      });
+      assert.equal(due, false);
+      assert.deepEqual(core.keepaliveInfo(), { lastAttemptAt: dueAt, lastOk: false });
+      assert.equal(fs.existsSync(file), true);
+
+      await core.forgetCredential();
+      assert.equal(fs.existsSync(file), false, "forgetCredential 必须清掉 keepalive.json");
+      assert.deepEqual(core.keepaliveInfo(), { lastAttemptAt: null, lastOk: null });
+    } finally {
+      await core.forgetCredential();
+    }
+  }));
+
+test("凭证 keepalive：成功后替换 cred/persist 并记 lastOk；失败保留原 cred；未授权/忙碌跳过", async () => {
+  await withIsolatedState({ ATP_STATE_DIR: "keepalive-run-state", ATP_STATE_ROOT: "keepalive-run-root" }, async () => {
+    const edge = { id: "edge", label: "Edge", exe: "edge.exe", userDataDir: null, family: "chromium" };
+    const handle = { browserId: "edge", pid: 1, port: 9222, child: {} };
+    try {
+      await core.forgetCredential();
+      let detectCalls = 0;
+      assert.equal(
+        await core.runKeepalive({
+          detect: async () => {
+            detectCalls += 1;
+            return { browsers: [edge], adapters: ["cdp-own-profile"], preferred: "cdp-own-profile" };
+          },
+        }),
+        false,
+      );
+      assert.equal(detectCalls, 0, "未授权时 runKeepalive 不得探测/起浏览器");
+      assert.deepEqual(core.keepaliveInfo(), { lastAttemptAt: null, lastOk: null });
+
+      await core.probeCredential({ restore: async () => ({ kind: "cookie", jar: "old=1; b=2", source: "browser-session" }) });
+      assert.equal(core.credentialSource(), "browser-session");
+      assert.equal(core.credentialStorage(), "none");
+      const recoveryFile = path.join(process.env.ATP_STATE_ROOT, "recovery.json");
+      fs.mkdirSync(process.env.ATP_STATE_ROOT, { recursive: true });
+      fs.writeFileSync(recoveryFile, JSON.stringify({ attemptedAt: 40_000, ok: false }));
+      let launchOpts = null;
+      let closed = 0;
+      const probed = [];
+      const ok = await core.runKeepalive({
+        now: () => 50_000,
+        detect: async () => ({ browsers: [edge], adapters: ["cdp-own-profile"], preferred: "cdp-own-profile" }),
+        launch: async (_browser, _signal, opts) => {
+          launchOpts = opts;
+          return handle;
+        },
+        prime: async () => {},
+        readChromium: async () => "new=1; c=2",
+        userAgent: async () => "UA/9",
+        probe: async (c) => {
+          probed.push(c);
+          return { ok: true };
+        },
+        sleep: async () => {},
+        close: async () => {
+          closed += 1;
+        },
+      });
+      assert.equal(ok, true);
+      assert.deepEqual(launchOpts, { quiet: true }, "保活必须静默启动");
+      assert.deepEqual(probed, [{ kind: "cookie", jar: "new=1; c=2", source: "browser-session", ua: "UA/9" }]);
+      assert.equal(core.credentialSource(), "browser-session", "成功后 cred 替换为新的 browser-session");
+      assert.notEqual(core.credentialStorage(), "none", "保活成功必须 persist()");
+      assert.equal(closed, 1, "finally 必须关闭自有浏览器");
+      assert.deepEqual(core.keepaliveInfo(), { lastAttemptAt: 50_000, lastOk: true });
+      assert.equal(fs.existsSync(recoveryFile), false, "保活成功（persist）必须清掉自愈冷却 recovery.json");
+      assert.equal(fs.existsSync(path.join(process.env.ATP_STATE_ROOT, "keepalive.json")), true, "keepalive.json 独立落盘");
+
+      // 失败：保留原 cred 不 invalidate，记录 lastOk false，finally 关闭浏览器
+      await core.forgetCredential();
+      await core.probeCredential({ restore: async () => ({ kind: "cookie", jar: "old=1; b=2", source: "browser-session" }) });
+      assert.equal(core.credentialStorage(), "none");
+      fs.mkdirSync(process.env.ATP_STATE_ROOT, { recursive: true });
+      fs.writeFileSync(recoveryFile, JSON.stringify({ attemptedAt: 55_000, ok: false }));
+      let failClosed = 0;
+      const failed = await core.runKeepalive({
+        now: () => 60_000,
+        timeoutMs: 30,
+        detect: async () => ({ browsers: [edge], adapters: ["cdp-own-profile"], preferred: "cdp-own-profile" }),
+        launch: async () => handle,
+        prime: async () => {},
+        readChromium: async () => null,
+        userAgent: async () => "UA/9",
+        probe: async () => ({ ok: true }),
+        close: async () => {
+          failClosed += 1;
+        },
+      });
+      assert.equal(failed, false);
+      assert.equal(core.credentialSource(), "browser-session", "保活失败不得替换/作废现有凭证");
+      assert.equal(core.credentialStorage(), "none", "保活失败不得 persist()");
+      assert.equal(await core.probeCredential(), "authorized", "保活失败不得把授权状态推成 expired/none");
+      assert.equal(failClosed, 1);
+      assert.deepEqual(core.keepaliveInfo(), { lastAttemptAt: 60_000, lastOk: false });
+      assert.equal(fs.existsSync(recoveryFile), true, "保活失败不得清/改自愈冷却 recovery.json（两文件独立）");
+
+      // 启动后异常（prime 抛错）：finally 必须关闭浏览器、返回 false、不动 cred
+      let errClosed = 0;
+      const errored = await core.runKeepalive({
+        now: () => 70_000,
+        detect: async () => ({ browsers: [edge], adapters: ["cdp-own-profile"], preferred: "cdp-own-profile" }),
+        launch: async () => handle,
+        prime: async () => {
+          throw new Error("boom");
+        },
+        close: async () => {
+          errClosed += 1;
+        },
+      });
+      assert.equal(errored, false);
+      assert.equal(errClosed, 1, "异常路径 finally 必须关闭自有浏览器");
+      assert.equal(core.credentialSource(), "browser-session", "异常不得改动现有凭证");
+      assert.deepEqual(core.keepaliveInfo(), { lastAttemptAt: 70_000, lastOk: false });
+
+      // login 进行中（忙碌）→ maybeKeepalive/runKeepalive 跳过，不探测
+      let resolveDetect;
+      const gate = new Promise((res) => {
+        resolveDetect = res;
+      });
+      const loginPromise = core.login({
+        signal: new AbortController().signal,
+        onProgress: () => {},
+        adapters: ["manual-paste"],
+        deps: { detect: () => gate },
+      });
+      await new Promise((res) => setImmediate(res)); // login 先 await cancelKeepalive 再置 busy
+      assert.equal(core.isAuthBusy(), true);
+      let busyDetect = 0;
+      const busyMock = {
+        detect: async () => {
+          busyDetect += 1;
+          return { browsers: [], adapters: [], preferred: null };
+        },
+      };
+      assert.equal(await core.maybeKeepalive({ ...busyMock, now: () => 10_000_000 }), false);
+      assert.equal(await core.runKeepalive(busyMock), false);
+      assert.equal(busyDetect, 0, "忙碌时不得开始保活");
+      resolveDetect({ browsers: [], adapters: ["manual-paste"], preferred: "manual-paste" });
+      await loginPromise;
+      assert.equal(core.isAuthBusy(), false);
+      // 上面的 login 走 manual-paste 把状态机停在 manual-needed；重新探针恢复 authorized（cred 仍在）
+      assert.equal(await core.probeCredential(), "authorized");
+
+      // login 显式 cancelKeepalive()：中止进行中的保活、关闭自有浏览器，互斥计数归零
+      let cancelledClosed = 0;
+      let cancelledLogin = null;
+      const cancelled = await core.runKeepalive({
+        now: () => 80_000,
+        detect: async () => ({ browsers: [edge], adapters: ["cdp-own-profile"], preferred: "cdp-own-profile" }),
+        launch: async () => {
+          cancelledLogin = core.login({
+            signal: new AbortController().signal,
+            onProgress: () => {},
+            adapters: ["manual-paste"],
+            deps: { detect: async () => ({ browsers: [], adapters: ["manual-paste"], preferred: "manual-paste" }) },
+          });
+          return handle;
+        },
+        prime: async () => {},
+        close: async () => {
+          cancelledClosed += 1;
+        },
+      });
+      assert.equal(cancelled, false, "被 login 取消的保活应返回 false");
+      assert.equal(cancelledClosed, 1, "被 login 取消的保活必须关闭自有浏览器");
+      assert.equal((await cancelledLogin).ok, false);
+      assert.equal(core.isAuthBusy(), false, "保活与登录结束后互斥计数归零");
+      assert.deepEqual(core.keepaliveInfo(), { lastAttemptAt: 80_000, lastOk: false });
+    } finally {
+      await core.forgetCredential();
+    }
+  });
+});
+
 test("凭证 recoverFromBrowser：首罐有效直接成功；jar 不变不重复探针；jar 变化才探针并返回", async () => {
   const chromium = { id: "edge", label: "Edge", exe: "edge.exe", userDataDir: null, family: "chromium" };
   const handle = { browserId: "edge", pid: 1, port: 9222, child: {} };
+  const launchOpts = [];
   const baseDeps = (overrides) => ({
     detect: async () => ({ browsers: [chromium], adapters: ["cdp-own-profile"], preferred: "cdp-own-profile" }),
-    launch: async () => handle,
+    launch: async (_browser, _signal, opts) => {
+      launchOpts.push(opts);
+      return handle;
+    },
     prime: async () => {},
     userAgent: async () => "UA/1",
     ...overrides,
@@ -2399,6 +2876,7 @@ test("凭证 recoverFromBrowser：首罐有效直接成功；jar 不变不重复
   assert.equal(probes, 1);
   assert.equal(sleeps, 0);
   assert.equal(closes, 1, "finally 必须关闭自有浏览器");
+  assert.deepEqual(launchOpts[0], { quiet: true }, "自动恢复必须静默启动（无头/离屏，不弹窗）");
 
   // (b)(c) 首罐失败；jar 不变不重复探针；jar 变化后探针成功返回新 cred
   const jars = ["j1", "j1", "j2"];
@@ -2488,6 +2966,271 @@ test("凭证 recoverFromBrowser：firefox-sqlite 优先成功不启动浏览器�
   assert.equal(launched, 1, "firefox 无 Cookie 时回退 cdp 自有 profile");
   assert.deepEqual(fallback, { kind: "cookie", jar: "cd=1; y=2", source: "browser-session" });
 });
+
+test("凭证 keepalive：maybeKeepalive 不冻结时钟，18s 轮询窗口到点结束并关闭浏览器", () =>
+  withIsolatedState({ ATP_STATE_DIR: "keepalive-clock-state", ATP_STATE_ROOT: "keepalive-clock-root" }, async () => {
+    const edge = { id: "edge", label: "Edge", exe: "edge.exe", userDataDir: null, family: "chromium" };
+    const handle = { browserId: "edge", pid: 1, port: 9222, child: {} };
+    try {
+      await core.forgetCredential();
+      await core.probeCredential({ restore: async () => ({ kind: "cookie", jar: "a=1; b=2", source: "browser-session" }) });
+      let clock = 100_000;
+      let reads = 0;
+      let closed = 0;
+      const ran = await core.maybeKeepalive({
+        now: () => clock,
+        timeoutMs: 5_000, // 若 18s 截止失效会退化成撞这个超时（迭代次数暴涨）
+        detect: async () => ({ browsers: [edge], adapters: ["cdp-own-profile"], preferred: "cdp-own-profile" }),
+        launch: async () => handle,
+        prime: async () => {},
+        readChromium: async () => {
+          reads += 1;
+          return null;
+        },
+        sleep: async (ms) => {
+          clock += ms; // 模拟 2s 轮询推进虚拟时钟
+        },
+        close: async () => {
+          closed += 1;
+        },
+      });
+      assert.equal(ran, false);
+      assert.equal(reads, 9, "18s 窗口每 2s 读一次 → 9 次后结束（不得退化成 60s 超时）");
+      assert.equal(clock, 100_000 + 18_000);
+      assert.equal(closed, 1);
+      assert.deepEqual(core.keepaliveInfo(), { lastAttemptAt: 100_000, lastOk: false });
+    } finally {
+      await core.forgetCredential();
+    }
+  }));
+
+test("凭证 keepalive：forgetCredential 取消并等待在跑保活，不回写 cred/persist/keepalive.json", () =>
+  withIsolatedState({ ATP_STATE_DIR: "keepalive-race-state", ATP_STATE_ROOT: "keepalive-race-root" }, async () => {
+    const edge = { id: "edge", label: "Edge", exe: "edge.exe", userDataDir: null, family: "chromium" };
+    const handle = { browserId: "edge", pid: 1, port: 9222, child: {} };
+    try {
+      await core.forgetCredential();
+      await core.probeCredential({ restore: async () => ({ kind: "cookie", jar: "old=1; b=2", source: "browser-session" }) });
+      let closed = 0;
+      let releaseRead;
+      const readGate = new Promise((res) => {
+        releaseRead = res;
+      });
+      let probeCalls = 0;
+      const running = core.runKeepalive({
+        now: () => 80_000,
+        timeoutMs: 5_000,
+        detect: async () => ({ browsers: [edge], adapters: ["cdp-own-profile"], preferred: "cdp-own-profile" }),
+        launch: async () => handle,
+        prime: async () => {},
+        readChromium: async () => {
+          await readGate; // 卡在保活中
+          return "new=1; c=2";
+        },
+        userAgent: async () => "UA/9",
+        probe: async () => {
+          probeCalls += 1;
+          return { ok: true };
+        },
+        sleep: async () => {},
+        close: async () => {
+          closed += 1;
+        },
+      });
+      await new Promise((res) => setImmediate(res)); // 让保活进入 readChromium 等待
+      const forgetting = core.forgetCredential();
+      releaseRead(); // 放行 read：即使读到新 cookie，epoch 已变不得回写
+      await forgetting;
+      assert.equal(await running, false);
+      assert.equal(probeCalls, 0, "forget 后旧保活不得继续探针");
+      assert.equal(closed, 1, "forget 必须等保活关闭自有浏览器");
+      assert.equal(await core.probeCredential(), "none", "登出后不得被旧保活复活为 authorized");
+      assert.equal(core.credentialSource(), null);
+      assert.equal(core.credentialStorage(), "none");
+      assert.deepEqual(core.keepaliveInfo(), { lastAttemptAt: null, lastOk: null });
+      assert.equal(fs.existsSync(path.join(process.env.ATP_STATE_ROOT, "credential.json")), false);
+      assert.equal(fs.existsSync(path.join(process.env.ATP_STATE_ROOT, "keepalive.json")), false);
+    } finally {
+      await core.forgetCredential();
+    }
+  }));
+
+test("凭证 keepalive：epoch 变更后即使探针成功也不回写 cred/persist；无在跑保活时 cancelKeepalive 也 resolve", () =>
+  withIsolatedState({ ATP_STATE_DIR: "keepalive-epoch-state", ATP_STATE_ROOT: "keepalive-epoch-root" }, async () => {
+    const edge = { id: "edge", label: "Edge", exe: "edge.exe", userDataDir: null, family: "chromium" };
+    const handle = { browserId: "edge", pid: 1, port: 9222, child: {} };
+    try {
+      await core.forgetCredential();
+      // 无在跑保活：cancelKeepalive 必须立刻 resolve，不抛错
+      await core.cancelKeepalive();
+      assert.equal(core.isAuthBusy(), false);
+      await core.probeCredential({ restore: async () => ({ kind: "cookie", jar: "old=1; b=2", source: "browser-session" }) });
+      let releaseProbe;
+      const probeGate = new Promise((res) => {
+        releaseProbe = res;
+      });
+      let probeCalls = 0;
+      let closed = 0;
+      const running = core.runKeepalive({
+        now: () => 90_000,
+        timeoutMs: 5_000,
+        detect: async () => ({ browsers: [edge], adapters: ["cdp-own-profile"], preferred: "cdp-own-profile" }),
+        launch: async () => handle,
+        prime: async () => {},
+        readChromium: async () => "new=1; c=2",
+        userAgent: async () => "UA/9",
+        probe: async () => {
+          probeCalls += 1;
+          await probeGate; // 探针已发起并最终成功，但期间发生登出
+          return { ok: true };
+        },
+        sleep: async () => {},
+        close: async () => {
+          closed += 1;
+        },
+      });
+      await new Promise((res) => setImmediate(res)); // 让保活进入探针等待
+      assert.equal(probeCalls, 1, "保活应已发起探针");
+      let forgetResolved = false;
+      const forgetting = core.forgetCredential().then(() => {
+        forgetResolved = true;
+      });
+      await new Promise((res) => setImmediate(res));
+      assert.equal(forgetResolved, false, "forgetCredential 必须等保活在跑的探针收尾后才完成");
+      releaseProbe();
+      await forgetting;
+      assert.equal(await running, false, "epoch 变更后即使探针成功也必须返回 false");
+      assert.equal(closed, 1, "必须关闭自有浏览器");
+      assert.equal(await core.probeCredential(), "none", "登出后不得被旧保活复活为 authorized");
+      assert.equal(core.credentialSource(), null);
+      assert.equal(core.credentialStorage(), "none", "epoch 变更后旧保活不得 persist");
+      assert.deepEqual(core.keepaliveInfo(), { lastAttemptAt: null, lastOk: null });
+      assert.equal(fs.existsSync(path.join(process.env.ATP_STATE_ROOT, "credential.json")), false);
+      assert.equal(fs.existsSync(path.join(process.env.ATP_STATE_ROOT, "keepalive.json")), false);
+      assert.equal(core.isAuthBusy(), false);
+    } finally {
+      await core.forgetCredential();
+    }
+  }));
+
+test("凭证 submitManualCookie：先取消并等待在跑保活收尾（abort 信号不触网），旧保活不得覆盖 cred/persist", () =>
+  withIsolatedState({ ATP_STATE_DIR: "manual-cancel-state", ATP_STATE_ROOT: "manual-cancel-root" }, async () => {
+    const edge = { id: "edge", label: "Edge", exe: "edge.exe", userDataDir: null, family: "chromium" };
+    const handle = { browserId: "edge", pid: 1, port: 9222, child: {} };
+    try {
+      await core.forgetCredential();
+      await core.probeCredential({ restore: async () => ({ kind: "cookie", jar: "old=1; b=2", source: "browser-session" }) });
+      let releaseProbe;
+      const probeGate = new Promise((res) => {
+        releaseProbe = res;
+      });
+      let closed = 0;
+      const running = core.runKeepalive({
+        now: () => 91_000,
+        timeoutMs: 5_000,
+        detect: async () => ({ browsers: [edge], adapters: ["cdp-own-profile"], preferred: "cdp-own-profile" }),
+        launch: async () => handle,
+        prime: async () => {},
+        readChromium: async () => "new=1; c=2",
+        userAgent: async () => "UA/9",
+        probe: async () => {
+          await probeGate;
+          return { ok: true };
+        },
+        sleep: async () => {},
+        close: async () => {
+          closed += 1;
+        },
+      });
+      await new Promise((res) => setImmediate(res)); // 让保活进入探针等待
+      const aborted = new AbortController();
+      aborted.abort(); // 已中止信号：探针立刻失败，绝不触网
+      let manualSettled = false;
+      const manual = core.submitManualCookie("m=1; n=2", aborted.signal).then((r) => {
+        manualSettled = true;
+        return r;
+      });
+      await new Promise((res) => setImmediate(res));
+      assert.equal(manualSettled, false, "submitManualCookie 必须先等保活收尾后才继续");
+      releaseProbe();
+      const result = await manual;
+      assert.equal(result.ok, false);
+      assert.equal(result.kind, "paste-invalid");
+      assert.equal(await running, false, "被 submitManualCookie 取消的保活返回 false");
+      assert.equal(closed, 1, "submitManualCookie 必须等保活关闭自有浏览器");
+      assert.equal(core.credentialSource(), "browser-session", "旧保活不得覆盖现有 cred");
+      assert.equal(core.credentialStorage(), "none", "旧保活不得 persist，手动探针失败也不落盘");
+      assert.deepEqual(core.keepaliveInfo(), { lastAttemptAt: 91_000, lastOk: false });
+      assert.equal(core.isAuthBusy(), false);
+    } finally {
+      await core.forgetCredential();
+    }
+  }));
+
+test("凭证 recoverFromBrowser：先取消并等待在跑保活收尾，旧保活不得覆盖 cred/persist", () =>
+  withIsolatedState({ ATP_STATE_DIR: "recover-cancel-state", ATP_STATE_ROOT: "recover-cancel-root" }, async () => {
+    const chromium = { id: "edge", label: "Edge", exe: "edge.exe", userDataDir: null, family: "chromium" };
+    const firefox = { id: "firefox", label: "Firefox", exe: "firefox.exe", userDataDir: "D:/ff", family: "firefox" };
+    const handle = { browserId: "edge", pid: 1, port: 9222, child: {} };
+    try {
+      await core.forgetCredential();
+      await core.probeCredential({ restore: async () => ({ kind: "cookie", jar: "old=1; b=2", source: "browser-session" }) });
+      let releaseProbe;
+      const probeGate = new Promise((res) => {
+        releaseProbe = res;
+      });
+      let closed = 0;
+      const running = core.runKeepalive({
+        now: () => 95_000,
+        timeoutMs: 5_000,
+        detect: async () => ({ browsers: [chromium], adapters: ["cdp-own-profile"], preferred: "cdp-own-profile" }),
+        launch: async () => handle,
+        prime: async () => {},
+        readChromium: async () => "new=1; c=2",
+        userAgent: async () => "UA/9",
+        probe: async () => {
+          await probeGate;
+          return { ok: true };
+        },
+        sleep: async () => {},
+        close: async () => {
+          closed += 1;
+        },
+      });
+      await new Promise((res) => setImmediate(res)); // 让保活进入探针等待
+      let recoverLaunched = 0;
+      let recoverResolved = false;
+      const recovering = core
+        .recoverFromBrowser({
+          detect: async () => ({ browsers: [firefox], adapters: ["firefox-sqlite"], preferred: "firefox-sqlite" }),
+          readFirefox: async () => "ff=1; x=2",
+          probe: async (c) => ({ ok: c.source === "firefox" }),
+          launch: async () => {
+            recoverLaunched += 1;
+            return handle;
+          },
+          close: async () => {},
+        })
+        .then((c) => {
+          recoverResolved = true;
+          return c;
+        });
+      await new Promise((res) => setImmediate(res));
+      assert.equal(recoverResolved, false, "recoverFromBrowser 必须先等保活收尾再开始恢复");
+      releaseProbe();
+      const recovered = await recovering;
+      assert.deepEqual(recovered, { kind: "cookie", jar: "ff=1; x=2", source: "firefox" });
+      assert.equal(recoverLaunched, 0);
+      assert.equal(await running, false, "被 recoverFromBrowser 取消的保活返回 false");
+      assert.equal(closed, 1, "recoverFromBrowser 必须等保活关闭自有浏览器");
+      assert.equal(core.credentialSource(), "browser-session", "旧保活不得覆盖现有 cred");
+      assert.equal(core.credentialStorage(), "none", "旧保活不得 persist");
+      assert.deepEqual(core.keepaliveInfo(), { lastAttemptAt: 95_000, lastOk: false });
+      assert.equal(core.isAuthBusy(), false);
+    } finally {
+      await core.forgetCredential();
+    }
+  }));
 
 // ═════════════════ A6-7 detect()：候选表 + 假 home 目录 ═════════════════
 
@@ -2736,7 +3479,7 @@ async function advanceWait(harness, seconds) {
 
 function sampleGuiPanel() {
   return {
-    version: "0.4.3",
+    version: "0.4.4",
     fetchedAt: new Date(2026, 0, 2, 3, 4, 5).toISOString(),
     fromCache: false,
     auth: { state: "none", source: null, storage: "none", recovery: { attemptedAt: null, ok: null } },
@@ -3236,7 +3979,7 @@ guiTest("GUI store：status 400/404 未就绪竞态短退避重试，成功前�
     await advanceWait(env.harness, 1.5);
     assert.equal(env.calls("status").length, 3);
     await env.harness.flush();
-    assert.equal(env.store.state.data.version, "0.4.3");
+    assert.equal(env.store.state.data.version, "0.4.4");
     assert.equal(env.store.state.error, null);
     assert.equal(env.store.state.refreshing, false);
     assert.equal(env.toasts.length, 0);
@@ -3324,7 +4067,7 @@ guiTest("GUI store：refresh 进行中重入被忽略（不并发、不提前清
     first.resolve(rpcOk(sampleGuiPanel()));
     pending = null;
     await env.harness.flush();
-    assert.equal(env.store.state.data.version, "0.4.3");
+    assert.equal(env.store.state.data.version, "0.4.4");
     assert.equal(env.store.state.refreshing, false);
 
     const second = deferred();
@@ -4226,7 +4969,7 @@ guiTest("GUI init：面板/设置页/dialog 渲染同步返回 ui 节点，Memo 
     assert.equal(memoCalls[0].version, env.version());
     assert.ok(memoCalls[0].version >= 1);
     const panelText = uiStrings(panelNode).join("\n");
-    for (const expected of ["Token Plan", "v0.4.3", "套餐", "月额度", "近 7 天", "近 5 小时", "模型折扣", "授权"]) {
+    for (const expected of ["Token Plan", "v0.4.4", "套餐", "月额度", "近 7 天", "近 5 小时", "模型折扣", "授权"]) {
       assert.ok(panelText.includes(expected), `面板缺少文案 ${expected}`);
     }
     assert.ok(panelText.includes("≈32,655/45,000"), "credits.exact=false 应带 ≈");
@@ -4981,7 +5724,7 @@ guiTest("GUI 清单：gui/plugin.toml 通过 plugin.schema.json 校验且 versio
 
 guiTest("GUI 清单：package.json 指向 Psychoscript 插件，无旧 Vite/Electron 依赖与清单", () => {
   const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-  assert.equal(pkg.version, "0.4.3");
+  assert.equal(pkg.version, "0.4.4");
   assert.equal(pkg.exports["./gui-experimental"]?.default, "./gui/plugin.toml");
   assert.ok(pkg.files.includes("gui"));
   assert.ok(!pkg.files.includes("dist/gui-experimental.cjs"));

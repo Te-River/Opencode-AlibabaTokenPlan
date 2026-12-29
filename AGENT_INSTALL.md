@@ -32,7 +32,7 @@ Desktop 2.6.0 首次加载时会请求用户批准。
 1. **Desktop 注册在 `opencode.jsonc` 的 `plugins[]`；TUI 注册在 `cli.json` 的 `plugins[]`**。两个文件都写是正常配置，不是故障。
 2. 三个入口不要互换：Desktop 依赖 `.`（server）与 `./gui-experimental`（GUI，`gui/plugin.toml`），TUI 依赖 `./tui`。
 3. `tui.json` 的 `plugin[]` **不是 V2 的注册点**，不要依赖它（留空即可）。
-4. 优先安装**钉住版本**（如 `@0.4.3`）而不是 `@latest`：registry 的 `latest` 元数据经常滞后。
+4. 优先安装**钉住版本**（如 `@0.4.4`）而不是 `@latest`：registry 的 `latest` 元数据经常滞后。
 5. 安装后必须让用户**完全退出对应宿主再重开**；Desktop 只关窗口不算退出，TUI 只开新会话不会重载。
 6. Desktop 2.6.0 首次加载 GUI 会请求批准 `server-write` capability（`gui/plugin.toml` 声明，RPC 必需）；让用户选择允许，拒绝后面板/设置页/dialog 不出现。
 7. 不要删除或迁移 `%LOCALAPPDATA%\alibabatokenplan\`（凭证、本地用量历史、浏览器 profile 都在这里）。
@@ -45,23 +45,23 @@ Desktop 2.6.0 首次加载时会请求用户批准。
    Copy-Item "$cfg\cli.json" "$cfg\cli.json.bak-$stamp" -Force
    Copy-Item "$cfg\opencode.jsonc" "$cfg\opencode.jsonc.bak-$stamp" -Force
    ```
-2. 联网安装钉版（示例版本 `0.4.3`，以实际发布为准）：
+2. 联网安装钉版（示例版本 `0.4.4`，以实际发布为准）：
    ```powershell
-   opencode plugin add "@te-river/opencode-alibabatokenplan@0.4.3"
+   opencode plugin add "@te-river/opencode-alibabatokenplan@0.4.4"
    ```
    - 若报 404 / tarball Not found：registry 还在传播，等 2–5 分钟后重试；不要改用本地目录长期运行。
 3. **按宿主注册**（`plugin add` 可能只写一处，按下面补齐）：
-   - Desktop 2.6.0+：`opencode.jsonc` 的 `plugins[]` 含 `@te-river/opencode-alibabatokenplan@0.4.3`：
+   - Desktop 2.6.0+：`opencode.jsonc` 的 `plugins[]` 含 `@te-river/opencode-alibabatokenplan@0.4.4`：
      ```jsonc
-     { "plugins": ["@te-river/opencode-alibabatokenplan@0.4.3"] }
+     { "plugins": ["@te-river/opencode-alibabatokenplan@0.4.4"] }
      ```
    - TUI：`cli.json` 的 `plugins[]` 含同一钉版；`tui.json` 的 `plugin[]` 留空。
    - 两个都写是允许的。**0.3.0 起 `opencode.jsonc` 条目是 Desktop 的必要配置，不要按 0.2.x 的旧规则删除。**
 4. 验证安装产物：
    ```powershell
-   $pkg = "$env:USERPROFILE\.cache\opencode\npm\@te-river\opencode-alibabatokenplan@0.4.3"
+   $pkg = "$env:USERPROFILE\.cache\opencode\npm\@te-river\opencode-alibabatokenplan@0.4.4"
    Get-ChildItem "$pkg\gui","$pkg\dist" -ErrorAction SilentlyContinue
-   opencode plugin list   # 应出现 @te-river/opencode-alibabatokenplan@0.4.3
+   opencode plugin list   # 应出现 @te-river/opencode-alibabatokenplan@0.4.4
    ```
    发布包内应同时存在 `gui/plugin.toml`、`gui/init.js`、`dist/server.js`、`dist/tui.js`（不再有 `dist/gui-experimental.cjs`）。
 
@@ -70,7 +70,7 @@ Desktop 2.6.0 首次加载时会请求用户批准。
 **Desktop：** 让用户**完全退出 Desktop 2.6.0+ 并重新打开**，然后检查：
 
 1. 首次加载 GUI 时批准 `server-write` capability。
-2. **Settings > Extensions** 里出现 **Token Plan**（显示版本 `v0.4.3` 与授权状态）。
+2. **Settings > Extensions** 里出现 **Token Plan**（显示版本 `v0.4.4` 与授权状态）。
 3. 侧栏出现 **Token Plan** 标签，或命令面板搜索「打开 Token Plan」能打开；命令面板「Token Plan 授权」（或 `mod+shift+t`）弹出授权 dialog，底部「关闭」按钮可关闭。
 4. 三条用量可见：月额度（满宽进度条：连续百分比宽度，所有非 0 段至少 3pt、未用亮色 / 已用轨道灰、百分比按用量变色）、近 7 天（周期段黄）、近 5 小时（周期段青；未用/周期/已用所有非 0 段均至少 3pt），以及模型折扣（官方顺序、窗口倒计时、现价/原价折扣、来源链接）。
 5. 首次使用在设置页按「授权」：自动拉起首选浏览器登录；要换方式点「更多授权方式」选浏览器，或用「粘贴 Cookie」（不回显）。授权失败卡片会显示具体原因。
@@ -78,7 +78,7 @@ Desktop 2.6.0 首次加载时会请求用户批准。
 **TUI：** 让用户**完全退出 OpenCode TUI 并重新打开**，然后检查：
 
 1. `/plugins`：**TUI 段**出现该插件。
-2. `/tokenplan`：标题含版本号（例：`Token Plan 额度与优惠 · v0.4.3`）。
+2. `/tokenplan`：标题含版本号（例：`Token Plan 额度与优惠 · v0.4.4`）。
 3. 侧栏顺序与内容：
    ```
    月额度 · <N>d<N>h 后重置
@@ -126,7 +126,7 @@ Desktop 2.6.0 首次加载时会请求用户批准。
 cd D:\Github\Opencode-AlibabaTokenPlan
 npm install
 npm run typecheck
-npm test          # node scripts/test.mjs（173 条）
+npm test          # node scripts/test.mjs（183 条）
 npm run build     # esbuild: dist/tui.js + dist/server.js + dist/core.mjs；校验 gui/plugin.toml + gui/init.js
 npm run smoke     # TUI 加载形状 + gui 加载/注册/首帧渲染
 ```
@@ -141,4 +141,5 @@ npm run smoke     # TUI 加载形状 + gui 加载/注册/首帧渲染
 - 本文件覆盖双宿主：Desktop 只读 `opencode.jsonc`，TUI 读 `cli.json`；0.2.x 的「TUI-only」规则已作废。
 - 0.3.8 起 Desktop GUI 需要 OpenCode Desktop 2.6.0+（Psychoscript 插件：`./gui-experimental` → `gui/plugin.toml`）。
 - 近 7 天 / 近 5 小时消耗 = 当前累计百分比 − 窗口起点前最近本地累计样本（8 天保留）；掉授权/离线不丢基线；窗口内无样本时显示「数据采集中」；「合计 xx Token」来自服务端遥测。
+- 会话保持/保活：自有 profile 写 `session.restore_on_startup=1` + `--restore-last-session`；登录成功后等 6s 落盘；每 12h 静默保活访问（无头/离屏，不弹窗）；过期恢复也静默；状态根新增 `keepalive.json`（节流元数据，不含凭证）。
 - 若 OpenCode 后续版本改变插件注册方式，以官方文档 `opencode.ai/docs/plugins` 为准。

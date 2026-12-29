@@ -17,14 +17,14 @@ TUI 在侧栏与页脚各有一行摘要；Desktop 2.6.0+ 提供侧栏 `Token Pl
 ```jsonc
 // ~/.config/opencode/opencode.jsonc —— Desktop（server + GUI）
 {
-  "plugins": ["@te-river/opencode-alibabatokenplan@0.4.3"]
+  "plugins": ["@te-river/opencode-alibabatokenplan@0.4.4"]
 }
 ```
 
 ```jsonc
 // ~/.config/opencode/cli.json —— TUI
 {
-  "plugins": ["@te-river/opencode-alibabatokenplan@0.4.3"]
+  "plugins": ["@te-river/opencode-alibabatokenplan@0.4.4"]
 }
 ```
 
@@ -35,7 +35,7 @@ Desktop 验证：首次加载 GUI 时 Desktop 会请求批准 `server-write` cap
 **Token Plan** 标签，或命令面板搜索「打开 Token Plan」→ 按「授权」直接拉起首选适配器的浏览器完成登录
 （要换 Firefox / 粘贴 Cookie 等点「更多授权方式」）。命令面板「Token Plan 授权」或 `mod+shift+t` 会弹出授权 dialog。
 
-TUI 验证：`/tokenplan` 标题显示 `Token Plan 额度与优惠 · v0.4.3`，侧栏出现额度条与模型折扣；
+TUI 验证：`/tokenplan` 标题显示 `Token Plan 额度与优惠 · v0.4.4`，侧栏出现额度条与模型折扣；
 首次运行侧栏显示 `额度 未授权 · …`，打开 `/tokenplan` → 按 `a` → 选中一个可用浏览器登录一次。
 
 ## 界面
@@ -88,7 +88,10 @@ Cookie 串（单行，至少两个 `name=value` 对）粘进对话框，校验�
 - 授权：点「授权」（或「重新授权」）先 `detect()`，首选适配器非 `manual-paste` 就直接拉起浏览器登录；「更多授权方式」展开完整
   适配器列表（启动浏览器登录 / Firefox 会话 / 粘贴 Cookie）。失败原因透传：专用浏览器窗口被占用、浏览器启动失败、登录超时各有文案；
   成功后显示凭证存放方式（DPAPI 加密保存 / 仅本次会话）。
-- 会话过期自愈：检测到 401 后用专用浏览器恢复——CDP 就绪后导航控制台页并每 2s 轮询 Cookie（单次探针 ≤8s，总超时 60s）；
+- 会话保持：自有 profile 写 `Default/Preferences` 的 `session.restore_on_startup = 1` 且启动带 `--restore-last-session`
+  （会话 Cookie 随浏览器重启恢复）；登录探针成功后等 6s 落盘再关浏览器；每 12h 用无头（失败退离屏）自有 profile 静默访问一次
+  控制台刷新会话（元数据 `keepalive.json`，随退出登录清理，不含凭证）。
+- 会话过期自愈：检测到 401 后用静默无头（失败退离屏，不弹窗）专用浏览器恢复——CDP 就绪后导航控制台页并每 2s 轮询 Cookie（单次探针 ≤8s，总超时 60s）；
   失败冷却 30 分钟并落盘 `recovery.json`（跨重启生效），GUI 显示「自动恢复失败 · 请重新授权」。
 - 失败可见：server 不可达时页面显示「Server 未连接」与重试按钮，授权失败逐条显示原因，不静默。TUI 授权流程未变。
 
@@ -148,7 +151,7 @@ Cookie 串（单行，至少两个 `name=value` 对）粘进对话框，校验�
 npm install
 npm run build      # esbuild: dist/tui.js + dist/server.js + dist/core.mjs，并校验 gui/plugin.toml + gui/init.js
 npm run typecheck  # tsc --noEmit
-npm test           # core 单测 + GUI 逻辑测试（173 条）
+npm test           # core 单测 + GUI 逻辑测试（183 条）
 npm run smoke      # TUI 加载形状 + gui 加载/注册/首帧渲染
 ```
 
